@@ -8,7 +8,14 @@
 #   make clean    # remove build artefacts
 
 BUILD_DIR ?= build
-CXX ?= c++
+
+# GNU make predefines CXX=g++, which may not exist on the judge image (it ships
+# clang++ only), so pick a compiler that is actually present unless the caller
+# overrides CXX explicitly.
+ifeq ($(origin CXX),default)
+CXX := $(shell command -v clang++ 2>/dev/null || command -v g++ 2>/dev/null || command -v c++)
+endif
+
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra
 
 SRCS := $(wildcard src/*.cpp)
