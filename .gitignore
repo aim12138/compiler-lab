@@ -1,0 +1,5 @@
+build/
+compiler
+*.o
+*.dSYM/
+.DS_Store
