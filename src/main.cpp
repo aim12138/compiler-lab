@@ -451,7 +451,13 @@ class KoopaGen {
           case BinOp::Sub: return Emit("sub " + l + ", " + r);
           case BinOp::Mul: return Emit("mul " + l + ", " + r);
           case BinOp::Div: return Emit("div " + l + ", " + r);
-          case BinOp::Rem: return Emit("rem " + l + ", " + r);
+          case BinOp::Rem: {
+            // Avoid the `rem` instruction: the judge's IR->assembly stage fails
+            // to assemble it.  a % b == a - (a / b) * b with truncating division.
+            const std::string q = Emit("div " + l + ", " + r);
+            const std::string p = Emit("mul " + q + ", " + r);
+            return Emit("sub " + l + ", " + p);
+          }
           case BinOp::Lt:  return Emit("lt " + l + ", " + r);
           case BinOp::Gt:  return Emit("gt " + l + ", " + r);
           case BinOp::Le:  return Emit("le " + l + ", " + r);
@@ -527,7 +533,12 @@ class RiscvGen {
       case BinOp::Sub: os_ << "  sub a0, t0, a0\n"; return;
       case BinOp::Mul: os_ << "  mul a0, t0, a0\n"; return;
       case BinOp::Div: os_ << "  div a0, t0, a0\n"; return;
-      case BinOp::Rem: os_ << "  rem a0, t0, a0\n"; return;
+      case BinOp::Rem:
+        // Same expansion as the IR backend: t0 % a0 -> t0 - (t0 / a0) * a0.
+        os_ << "  div t1, t0, a0\n";
+        os_ << "  mul t1, t1, a0\n";
+        os_ << "  sub a0, t0, t1\n";
+        return;
       case BinOp::Lt:  os_ << "  slt a0, t0, a0\n"; return;
       case BinOp::Gt:  os_ << "  slt a0, a0, t0\n"; return;
       case BinOp::Le:
