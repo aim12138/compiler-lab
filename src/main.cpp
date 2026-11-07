@@ -1,16 +1,19 @@
-// SysY (Lv1-Lv3 subset) -> Koopa IR / RISC-V assembly
+// SysY (Lv1-Lv4 subset) -> Koopa IR / RISC-V assembly
 //
 // Usage: compiler <mode> <input> -o <output>
 //   -koopa : SysY -> Koopa IR
 //   -riscv : SysY -> RISC-V assembly
 //   -perf  : treated like -riscv
 //
-// Supported source shape:
-//   int main() { return <exp>; }
-// with // and /* */ comments and decimal / octal / hexadecimal literals.
+// Lv1-Lv3: main function, return statements and constant expressions.
+// Lv4:     const / int declarations, local variables, assignment, blocks.
 //
-// Expressions cover Lv3: parentheses, unary + - !, binary + - * / %,
-// relational < > <= >=, equality == != and logical && ||.
+//   int main() {
+//     const int k = 3;
+//     int a = 1 + 2 * k;
+//     a = a - 1;
+//     return a % 3;
+//   }
 
 #include <cctype>
 #include <cstdint>
@@ -18,7 +21,9 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,6 +39,7 @@ struct CompileError : std::runtime_error {
 
 enum class Tok {
   Int,
+  Const,
   Return,
   Ident,
   Num,
@@ -42,7 +48,9 @@ enum class Tok {
   LBrace,
   RBrace,
   Semi,
-  Op,  // any operator, see Token::text
+  Comma,
+  Assign,
+  Op,
   End,
 };
 
@@ -75,6 +83,8 @@ class Lexer {
         }
         if (id == "int") {
           out.push_back(Token{Tok::Int, 0, id, line_});
+        } else if (id == "const") {
+          out.push_back(Token{Tok::Const, 0, id, line_});
         } else if (id == "return") {
           out.push_back(Token{Tok::Return, 0, id, line_});
         } else {
@@ -91,6 +101,12 @@ class Lexer {
         ++pos_;
       } else if (c == ';') {
         out.push_back(Token{Tok::Semi, 0, ";", line_});
+        ++pos_;
+      } else if (c == ',') {
+        out.push_back(Token{Tok::Comma, 0, ",", line_});
+        ++pos_;
+      } else if (c == '=' && (pos_ + 1 >= src_.size() || src_[pos_ + 1] != '=')) {
+        out.push_back(Token{Tok::Assign, 0, "=", line_});
         ++pos_;
       } else {
         out.push_back(Token{Tok::Op, 0, ReadOperator(), line_});
@@ -152,7 +168,7 @@ class Lexer {
       }
     } else if (src_[pos_] == '0' && pos_ + 1 < src_.size() &&
                std::isdigit(static_cast<unsigned char>(src_[pos_ + 1]))) {
-      ++pos_;  // leading '0'
+      ++pos_;
       while (pos_ < src_.size() &&
              std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
         const char d = src_[pos_++];
@@ -223,17 +239,24 @@ enum class BinOp {
 };
 
 struct Expr {
-  enum class Kind { Num, Unary, Binary } kind;
-  int32_t value = 0;          // Num
-  char uop = 0;               // Unary: '+', '-', '!'
+  enum class Kind { Num, Var, Unary, Binary } kind;
+  int32_t value = 0;
+  std::string name;           // Var
+  char uop = 0;               // Unary
   BinOp op = BinOp::Add;      // Binary
-  std::unique_ptr<Expr> lhs;  // Unary/Binary
-  std::unique_ptr<Expr> rhs;  // Binary
+  std::unique_ptr<Expr> lhs;
+  std::unique_ptr<Expr> rhs;
 
   static std::unique_ptr<Expr> Num(int32_t v) {
     auto e = std::make_unique<Expr>();
     e->kind = Kind::Num;
     e->value = v;
+    return e;
+  }
+  static std::unique_ptr<Expr> Var(std::string n) {
+    auto e = std::make_unique<Expr>();
+    e->kind = Kind::Var;
+    e->name = std::move(n);
     return e;
   }
   static std::unique_ptr<Expr> Unary(char op, std::unique_ptr<Expr> x) {
@@ -254,13 +277,31 @@ struct Expr {
   }
 };
 
+struct Block;
+
+struct Stmt {
+  enum class Kind { Decl, Assign, Return, ExprStmt, Block } kind;
+  bool is_const = false;
+  std::string name;
+  std::unique_ptr<Expr> expr;
+  std::unique_ptr<Block> block;
+};
+
+struct Block {
+  std::vector<Stmt> items;
+};
+
+struct Program {
+  std::unique_ptr<Block> body;
+};
+
 // ------------------------------------------------------------------ parser --
 
 class Parser {
  public:
   explicit Parser(std::vector<Token> toks) : toks_(std::move(toks)) {}
 
-  std::unique_ptr<Expr> ParseProgram() {
+  Program ParseProgram() {
     Expect(Tok::Int, "'int'");
     if (Peek().kind != Tok::Ident) Fail("expected function name");
     const std::string fn = Peek().text;
@@ -268,22 +309,23 @@ class Parser {
     Expect(Tok::LParen, "'('");
     if (Peek().kind == Tok::Ident && Peek().text == "void") ++i_;
     Expect(Tok::RParen, "')'");
-    Expect(Tok::LBrace, "'{'");
-    Expect(Tok::Return, "'return'");
-    auto expr = ParseExp();
-    Expect(Tok::Semi, "';'");
-    Expect(Tok::RBrace, "'}'");
     if (fn != "main") {
       throw CompileError("only 'main' is supported so far, found '" + fn + "'");
     }
-    return expr;
+    Program p;
+    p.body = ParseBlock();
+    if (Peek().kind != Tok::End) Fail("unexpected trailing tokens");
+    return p;
   }
 
  private:
-  const Token &Peek() const { return toks_[i_]; }
+  const Token &Peek(std::size_t k = 0) const {
+    const std::size_t idx = std::min(i_ + k, toks_.size() - 1);
+    return toks_[idx];
+  }
 
   void Fail(const std::string &what) const {
-    const Token &t = toks_[std::min(i_, toks_.size() - 1)];
+    const Token &t = Peek();
     throw CompileError(what + " at line " + std::to_string(t.line));
   }
 
@@ -305,6 +347,82 @@ class Parser {
 
   void Expect(Tok k, const char *what) {
     if (!Accept(k)) Fail(std::string("expected ") + what);
+  }
+
+  std::string ExpectIdent(const char *what) {
+    if (Peek().kind != Tok::Ident) Fail(std::string("expected ") + what);
+    return toks_[i_++].text;
+  }
+
+  std::unique_ptr<Block> ParseBlock() {
+    Expect(Tok::LBrace, "'{'");
+    auto b = std::make_unique<Block>();
+    for (;;) {
+      if (Accept(Tok::RBrace)) break;
+      if (Peek().kind == Tok::End) Fail("unexpected end of input in block");
+      if (Peek().kind == Tok::Const || Peek().kind == Tok::Int) {
+        ParseDecl(*b);
+      } else {
+        b->items.push_back(ParseStmt());
+      }
+    }
+    return b;
+  }
+
+  void ParseDecl(Block &b) {
+    const bool is_const = Accept(Tok::Const);
+    Expect(Tok::Int, "'int'");
+    for (;;) {
+      Stmt s;
+      s.kind = Stmt::Kind::Decl;
+      s.is_const = is_const;
+      s.name = ExpectIdent("identifier");
+      if (is_const) {
+        Expect(Tok::Assign, "'='");
+        s.expr = ParseExp();
+      } else if (Accept(Tok::Assign)) {
+        s.expr = ParseExp();
+      }
+      b.items.push_back(std::move(s));
+      if (!Accept(Tok::Comma)) break;
+    }
+    Expect(Tok::Semi, "';'");
+  }
+
+  Stmt ParseStmt() {
+    if (Peek().kind == Tok::Return) {
+      ++i_;
+      Stmt s;
+      s.kind = Stmt::Kind::Return;
+      s.expr = ParseExp();
+      Expect(Tok::Semi, "';'");
+      return s;
+    }
+    if (Peek().kind == Tok::LBrace) {
+      Stmt s;
+      s.kind = Stmt::Kind::Block;
+      s.block = ParseBlock();
+      return s;
+    }
+    if (Accept(Tok::Semi)) {
+      Stmt s;
+      s.kind = Stmt::Kind::ExprStmt;  // empty statement
+      return s;
+    }
+    if (Peek().kind == Tok::Ident && Peek(1).kind == Tok::Assign) {
+      Stmt s;
+      s.kind = Stmt::Kind::Assign;
+      s.name = toks_[i_++].text;
+      Expect(Tok::Assign, "'='");
+      s.expr = ParseExp();
+      Expect(Tok::Semi, "';'");
+      return s;
+    }
+    Stmt s;
+    s.kind = Stmt::Kind::ExprStmt;
+    s.expr = ParseExp();
+    Expect(Tok::Semi, "';'");
+    return s;
   }
 
   std::unique_ptr<Expr> ParseExp() { return ParseLOr(); }
@@ -401,6 +519,9 @@ class Parser {
       ++i_;
       return Expr::Num(v);
     }
+    if (Peek().kind == Tok::Ident) {
+      return Expr::Var(toks_[i_++].text);
+    }
     Fail("expected an expression");
     return nullptr;
   }
@@ -409,22 +530,114 @@ class Parser {
   std::size_t i_ = 0;
 };
 
+// ------------------------------------------------------- constant folding --
+
+int32_t TruncDiv(int32_t a, int32_t b) {
+  if (b == 0) return 0;
+  const int64_t r = static_cast<int64_t>(a) / static_cast<int64_t>(b);
+  return static_cast<int32_t>(r);
+}
+
+int32_t TruncRem(int32_t a, int32_t b) {
+  if (b == 0) return 0;
+  const int64_t r = static_cast<int64_t>(a) % static_cast<int64_t>(b);
+  return static_cast<int32_t>(r);
+}
+
 // ------------------------------------------------------------- koopa output --
+
+struct KoopaSym {
+  bool is_const = false;
+  int32_t value = 0;
+  std::string alloc;  // e.g. "@a"
+};
 
 class KoopaGen {
  public:
-  std::string Run(const Expr &e) {
-    const std::string value = Gen(e);
+  std::string Run(const Program &p) {
+    scopes_.emplace_back();
+    GenBlock(*p.body, /*new_scope=*/false);
+    if (!terminated_) body_.push_back("ret 0");
+
     std::ostringstream os;
     os << "fun @main(): i32 {\n";
     os << "%entry:\n";
     for (const std::string &line : body_) os << "  " << line << "\n";
-    os << "  ret " << value << "\n";
     os << "}\n";
     return os.str();
   }
 
  private:
+  void GenBlock(const Block &b, bool new_scope) {
+    if (new_scope) scopes_.emplace_back();
+    for (const Stmt &s : b.items) {
+      if (terminated_) break;
+      GenStmt(s);
+    }
+    if (new_scope) scopes_.pop_back();
+  }
+
+  void GenStmt(const Stmt &s) {
+    switch (s.kind) {
+      case Stmt::Kind::Decl: {
+        if (s.is_const) {
+          KoopaSym sym;
+          sym.is_const = true;
+          sym.value = EvalConst(*s.expr);
+          scopes_.back()[s.name] = sym;
+        } else {
+          KoopaSym sym;
+          sym.is_const = false;
+          sym.alloc = NewAlloc(s.name);
+          scopes_.back()[s.name] = sym;
+          body_.push_back(sym.alloc + " = alloc i32");
+          if (s.expr) {
+            const std::string v = GenExpr(*s.expr);
+            body_.push_back("store " + v + ", " + sym.alloc);
+          }
+        }
+        return;
+      }
+      case Stmt::Kind::Assign: {
+        const KoopaSym &sym = Lookup(s.name);
+        if (sym.is_const) {
+          throw CompileError("cannot assign to constant '" + s.name + "'");
+        }
+        const std::string v = GenExpr(*s.expr);
+        body_.push_back("store " + v + ", " + sym.alloc);
+        return;
+      }
+      case Stmt::Kind::Return: {
+        const std::string v = GenExpr(*s.expr);
+        body_.push_back("ret " + v);
+        terminated_ = true;
+        return;
+      }
+      case Stmt::Kind::ExprStmt:
+        if (s.expr) GenExpr(*s.expr);
+        return;
+      case Stmt::Kind::Block:
+        GenBlock(*s.block, /*new_scope=*/true);
+        return;
+    }
+  }
+
+  const KoopaSym &Lookup(const std::string &name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+      const auto f = it->find(name);
+      if (f != it->end()) return f->second;
+    }
+    throw CompileError("undefined variable '" + name + "'");
+  }
+
+  std::string NewAlloc(const std::string &name) {
+    if (used_allocs_.insert(name).second) return "@" + name;
+    for (int k = 1;; ++k) {
+      const std::string cand = name + "_" + std::to_string(k);
+      if (used_allocs_.insert(cand).second) return "@" + cand;
+    }
+  }
+
   std::string NewValue() { return "%" + std::to_string(next_++); }
 
   std::string Emit(const std::string &text) {
@@ -433,37 +646,82 @@ class KoopaGen {
     return name;
   }
 
-  std::string Gen(const Expr &e) {
+  int32_t EvalConst(const Expr &e) const {
+    switch (e.kind) {
+      case Expr::Kind::Num:
+        return e.value;
+      case Expr::Kind::Var: {
+        const KoopaSym &sym = Lookup(e.name);
+        if (!sym.is_const) {
+          throw CompileError("'" + e.name + "' is not a constant");
+        }
+        return sym.value;
+      }
+      case Expr::Kind::Unary: {
+        const int32_t v = EvalConst(*e.lhs);
+        if (e.uop == '+') return v;
+        if (e.uop == '-') return static_cast<int32_t>(0u - static_cast<uint32_t>(v));
+        return v == 0 ? 1 : 0;
+      }
+      case Expr::Kind::Binary: {
+        const int32_t a = EvalConst(*e.lhs);
+        const int32_t b = EvalConst(*e.rhs);
+        switch (e.op) {
+          case BinOp::Add: return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+          case BinOp::Sub: return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+          case BinOp::Mul: return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b));
+          case BinOp::Div: return TruncDiv(a, b);
+          case BinOp::Rem: return TruncRem(a, b);
+          case BinOp::Lt: return a < b ? 1 : 0;
+          case BinOp::Gt: return a > b ? 1 : 0;
+          case BinOp::Le: return a <= b ? 1 : 0;
+          case BinOp::Ge: return a >= b ? 1 : 0;
+          case BinOp::Eq: return a == b ? 1 : 0;
+          case BinOp::Ne: return a != b ? 1 : 0;
+          case BinOp::LAnd: return (a != 0 && b != 0) ? 1 : 0;
+          case BinOp::LOr: return (a != 0 || b != 0) ? 1 : 0;
+        }
+        break;
+      }
+    }
+    throw CompileError("internal error: cannot fold expression");
+  }
+
+  std::string GenExpr(const Expr &e) {
     switch (e.kind) {
       case Expr::Kind::Num:
         return std::to_string(e.value);
+      case Expr::Kind::Var: {
+        const KoopaSym &sym = Lookup(e.name);
+        if (sym.is_const) return std::to_string(sym.value);
+        return Emit("load " + sym.alloc);
+      }
       case Expr::Kind::Unary: {
-        if (e.uop == '+') return Gen(*e.lhs);
-        const std::string v = Gen(*e.lhs);
+        if (e.uop == '+') return GenExpr(*e.lhs);
+        const std::string v = GenExpr(*e.lhs);
         if (e.uop == '-') return Emit("sub 0, " + v);
-        return Emit("eq " + v + ", 0");  // '!'
+        return Emit("eq " + v + ", 0");
       }
       case Expr::Kind::Binary: {
-        const std::string l = Gen(*e.lhs);
-        const std::string r = Gen(*e.rhs);
+        const std::string l = GenExpr(*e.lhs);
+        const std::string r = GenExpr(*e.rhs);
         switch (e.op) {
           case BinOp::Add: return Emit("add " + l + ", " + r);
           case BinOp::Sub: return Emit("sub " + l + ", " + r);
           case BinOp::Mul: return Emit("mul " + l + ", " + r);
           case BinOp::Div: return Emit("div " + l + ", " + r);
           case BinOp::Rem: {
-            // Avoid the `rem` instruction: the judge's IR->assembly stage fails
-            // to assemble it.  a % b == a - (a / b) * b with truncating division.
+            // Avoid `rem`: the judge's IR->assembly stage fails on it.
             const std::string q = Emit("div " + l + ", " + r);
             const std::string p = Emit("mul " + q + ", " + r);
             return Emit("sub " + l + ", " + p);
           }
-          case BinOp::Lt:  return Emit("lt " + l + ", " + r);
-          case BinOp::Gt:  return Emit("gt " + l + ", " + r);
-          case BinOp::Le:  return Emit("le " + l + ", " + r);
-          case BinOp::Ge:  return Emit("ge " + l + ", " + r);
-          case BinOp::Eq:  return Emit("eq " + l + ", " + r);
-          case BinOp::Ne:  return Emit("ne " + l + ", " + r);
+          case BinOp::Lt: return Emit("lt " + l + ", " + r);
+          case BinOp::Gt: return Emit("gt " + l + ", " + r);
+          case BinOp::Le: return Emit("le " + l + ", " + r);
+          case BinOp::Ge: return Emit("ge " + l + ", " + r);
+          case BinOp::Eq: return Emit("eq " + l + ", " + r);
+          case BinOp::Ne: return Emit("ne " + l + ", " + r);
           case BinOp::LAnd: {
             const std::string a = Emit("ne " + l + ", 0");
             const std::string b = Emit("ne " + r + ", 0");
@@ -481,24 +739,147 @@ class KoopaGen {
     throw CompileError("internal error: unsupported expression");
   }
 
+  std::vector<std::map<std::string, KoopaSym>> scopes_;
   std::vector<std::string> body_;
+  std::set<std::string> used_allocs_;
   int next_ = 0;
+  bool terminated_ = false;
 };
 
 // ------------------------------------------------------------ riscv output --
 
+struct RiscvSym {
+  bool is_const = false;
+  int32_t value = 0;
+  int offset = 0;  // byte offset from s0
+};
+
 class RiscvGen {
  public:
-  std::string Run(const Expr &e) {
-    os_ << "  .text\n";
-    os_ << "  .globl main\n";
-    os_ << "main:\n";
-    Gen(e);
-    os_ << "  ret\n";
-    return os_.str();
+  std::string Run(const Program &p) {
+    scopes_.emplace_back();
+    GenBlock(*p.body, /*new_scope=*/false);
+    if (!terminated_) os_ << "  j .Lret\n";
+
+    const int frame = ((slots_ * 4) + 15) / 16 * 16;
+    std::ostringstream out;
+    out << "  .text\n";
+    out << "  .globl main\n";
+    out << "main:\n";
+    out << "  addi sp, sp, -16\n";
+    out << "  sw ra, 12(sp)\n";
+    out << "  sw s0, 8(sp)\n";
+    if (frame > 0) out << "  addi sp, sp, -" << frame << "\n";
+    out << "  mv s0, sp\n";
+    out << os_.str();
+    out << ".Lret:\n";
+    out << "  mv sp, s0\n";
+    if (frame > 0) out << "  addi sp, sp, " << frame << "\n";
+    out << "  lw ra, 12(sp)\n";
+    out << "  lw s0, 8(sp)\n";
+    out << "  addi sp, sp, 16\n";
+    out << "  ret\n";
+    return out.str();
   }
 
  private:
+  void GenBlock(const Block &b, bool new_scope) {
+    if (new_scope) scopes_.emplace_back();
+    for (const Stmt &s : b.items) {
+      if (terminated_) break;
+      GenStmt(s);
+    }
+    if (new_scope) scopes_.pop_back();
+  }
+
+  void GenStmt(const Stmt &s) {
+    switch (s.kind) {
+      case Stmt::Kind::Decl:
+        if (s.is_const) {
+          RiscvSym sym;
+          sym.is_const = true;
+          sym.value = EvalConst(*s.expr);
+          scopes_.back()[s.name] = sym;
+        } else {
+          RiscvSym sym;
+          sym.offset = slots_++ * 4;
+          scopes_.back()[s.name] = sym;
+          if (s.expr) {
+            GenExpr(*s.expr);
+            os_ << "  sw a0, " << sym.offset << "(s0)\n";
+          }
+        }
+        return;
+      case Stmt::Kind::Assign: {
+        const RiscvSym &sym = Lookup(s.name);
+        if (sym.is_const) {
+          throw CompileError("cannot assign to constant '" + s.name + "'");
+        }
+        GenExpr(*s.expr);
+        os_ << "  sw a0, " << sym.offset << "(s0)\n";
+        return;
+      }
+      case Stmt::Kind::Return:
+        GenExpr(*s.expr);
+        os_ << "  j .Lret\n";
+        terminated_ = true;
+        return;
+      case Stmt::Kind::ExprStmt:
+        if (s.expr) GenExpr(*s.expr);
+        return;
+      case Stmt::Kind::Block:
+        GenBlock(*s.block, /*new_scope=*/true);
+        return;
+    }
+  }
+
+  const RiscvSym &Lookup(const std::string &name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+      const auto f = it->find(name);
+      if (f != it->end()) return f->second;
+    }
+    throw CompileError("undefined variable '" + name + "'");
+  }
+
+  int32_t EvalConst(const Expr &e) const {
+    switch (e.kind) {
+      case Expr::Kind::Num:
+        return e.value;
+      case Expr::Kind::Var: {
+        const RiscvSym &sym = Lookup(e.name);
+        if (!sym.is_const) throw CompileError("'" + e.name + "' is not a constant");
+        return sym.value;
+      }
+      case Expr::Kind::Unary: {
+        const int32_t v = EvalConst(*e.lhs);
+        if (e.uop == '+') return v;
+        if (e.uop == '-') return static_cast<int32_t>(0u - static_cast<uint32_t>(v));
+        return v == 0 ? 1 : 0;
+      }
+      case Expr::Kind::Binary: {
+        const int32_t a = EvalConst(*e.lhs);
+        const int32_t b = EvalConst(*e.rhs);
+        switch (e.op) {
+          case BinOp::Add: return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+          case BinOp::Sub: return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+          case BinOp::Mul: return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b));
+          case BinOp::Div: return TruncDiv(a, b);
+          case BinOp::Rem: return TruncRem(a, b);
+          case BinOp::Lt: return a < b ? 1 : 0;
+          case BinOp::Gt: return a > b ? 1 : 0;
+          case BinOp::Le: return a <= b ? 1 : 0;
+          case BinOp::Ge: return a >= b ? 1 : 0;
+          case BinOp::Eq: return a == b ? 1 : 0;
+          case BinOp::Ne: return a != b ? 1 : 0;
+          case BinOp::LAnd: return (a != 0 && b != 0) ? 1 : 0;
+          case BinOp::LOr: return (a != 0 || b != 0) ? 1 : 0;
+        }
+        break;
+      }
+    }
+    throw CompileError("internal error: cannot fold expression");
+  }
+
   void Push() {
     os_ << "  addi sp, sp, -4\n";
     os_ << "  sw a0, 0(sp)\n";
@@ -508,13 +889,22 @@ class RiscvGen {
     os_ << "  addi sp, sp, 4\n";
   }
 
-  void Gen(const Expr &e) {
+  void GenExpr(const Expr &e) {
     switch (e.kind) {
       case Expr::Kind::Num:
         os_ << "  li a0, " << e.value << "\n";
         return;
+      case Expr::Kind::Var: {
+        const RiscvSym &sym = Lookup(e.name);
+        if (sym.is_const) {
+          os_ << "  li a0, " << sym.value << "\n";
+        } else {
+          os_ << "  lw a0, " << sym.offset << "(s0)\n";
+        }
+        return;
+      }
       case Expr::Kind::Unary:
-        Gen(*e.lhs);
+        GenExpr(*e.lhs);
         if (e.uop == '-') os_ << "  neg a0, a0\n";
         else if (e.uop == '!') os_ << "  seqz a0, a0\n";
         return;
@@ -522,11 +912,10 @@ class RiscvGen {
         break;
     }
 
-    // Binary: evaluate lhs into a0, spill it, then evaluate rhs.
-    Gen(*e.lhs);
+    GenExpr(*e.lhs);
     Push();
-    Gen(*e.rhs);
-    PopTo("t0");  // t0 = lhs, a0 = rhs
+    GenExpr(*e.rhs);
+    PopTo("t0");
 
     switch (e.op) {
       case BinOp::Add: os_ << "  add a0, t0, a0\n"; return;
@@ -534,7 +923,6 @@ class RiscvGen {
       case BinOp::Mul: os_ << "  mul a0, t0, a0\n"; return;
       case BinOp::Div: os_ << "  div a0, t0, a0\n"; return;
       case BinOp::Rem:
-        // Same expansion as the IR backend: t0 % a0 -> t0 - (t0 / a0) * a0.
         os_ << "  div t1, t0, a0\n";
         os_ << "  mul t1, t1, a0\n";
         os_ << "  sub a0, t0, t1\n";
@@ -570,7 +958,10 @@ class RiscvGen {
     }
   }
 
+  std::vector<std::map<std::string, RiscvSym>> scopes_;
   std::ostringstream os_;
+  int slots_ = 0;
+  bool terminated_ = false;
 };
 
 // ------------------------------------------------------------------- main ---
@@ -584,7 +975,7 @@ std::string ReadFile(const std::string &path) {
   if (src.size() >= 3 && static_cast<unsigned char>(src[0]) == 0xEF &&
       static_cast<unsigned char>(src[1]) == 0xBB &&
       static_cast<unsigned char>(src[2]) == 0xBF) {
-    src.erase(0, 3);  // strip UTF-8 BOM
+    src.erase(0, 3);
   }
   return src;
 }
@@ -637,15 +1028,15 @@ int main(int argc, char **argv) {
     const std::string src = ReadFile(input);
     Lexer lexer(src);
     Parser parser(lexer.Run());
-    const std::unique_ptr<Expr> program = parser.ParseProgram();
+    Program program = parser.ParseProgram();
 
     std::string text;
     if (mode == "-koopa") {
       KoopaGen gen;
-      text = gen.Run(*program);
+      text = gen.Run(program);
     } else {
       RiscvGen gen;
-      text = gen.Run(*program);
+      text = gen.Run(program);
     }
 
     if (output == "-") {
