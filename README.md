@@ -19,7 +19,7 @@ make clean
 ./compiler -riscv input.c -o output.S       # SysY -> RISC-V 汇编
 ```
 
-## 支持的语法（Lv1–Lv4 范围）
+## 支持的语法（Lv1–Lv5 范围）
 
 ```c
 int main() {
@@ -52,6 +52,10 @@ int main() {
 
 变量落地：Koopa IR 用 `alloc`/`store`/`load`；RISC-V 用栈帧（`s0` 作帧基址），
 帧大小按 16 字节对齐，函数出入口保存/恢复 `ra`、`s0`。
+
+作用域（Lv5）：语句块 `{ ... }` 形成嵌套作用域，内层同名变量遮蔽外层（IR 中
+自动改名 `@a` / `@a_1`，汇编中各自独立栈槽），块结束后内层名字不再可见；
+常量同样参与遮蔽。
 
 ## 输出示例
 
