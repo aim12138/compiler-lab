@@ -1024,7 +1024,7 @@ class KoopaGen {
     }
   }
 
-  const KoopaSym &Lookup(const std::string &name) const {
+  KoopaSym Lookup(const std::string &name) const {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
       const auto f = it->find(name);
       if (f != it->end()) return f->second;
@@ -1435,7 +1435,7 @@ class RiscvGen {
     }
   }
 
-  const RiscvSym &Lookup(const std::string &name) const {
+  RiscvSym Lookup(const std::string &name) const {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
       const auto f = it->find(name);
       if (f != it->end()) return f->second;
@@ -1552,8 +1552,9 @@ class RiscvGen {
           GenExpr(*e.args[i]);
           Push();
         }
-        // stack arguments go below them (arg8 ends up at 0(sp))
-        for (int i = nreg; i < n; ++i) {
+        // stack arguments go below them, pushed in reverse so that the 9th
+        // argument (arg8) ends up at 0(sp) as the ABI requires
+        for (int i = n - 1; i >= nreg; --i) {
           GenExpr(*e.args[i]);
           Push();
         }
@@ -1562,9 +1563,8 @@ class RiscvGen {
           const int off = nstack * 4 + (nreg - 1 - i) * 4;
           os_buf_ << "  lw a" << i << ", " << off << "(sp)\n";
         }
-        if (nreg > 0) os_buf_ << "  addi sp, sp, " << nreg * 4 << "\n";
         os_buf_ << "  call " << e.name << "\n";
-        if (nstack > 0) os_buf_ << "  addi sp, sp, " << nstack * 4 << "\n";
+        if (n > 0) os_buf_ << "  addi sp, sp, " << n * 4 << "\n";
         os_buf_ << "  add sp, sp, s1\n";
         return;
       }
