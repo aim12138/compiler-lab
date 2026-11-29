@@ -836,7 +836,7 @@ class KoopaGen {
     for (const GlobalVar &g : p.globals) {
       if (g.is_const) continue;
       out << "global @" << g.name << " = alloc i32, "
-          << (g.has_init ? std::to_string(g.init) : std::string("zeroinit")) << "\n";
+          << (g.has_init ? g.init : 0) << "\n";
     }
     out << body.str();
     return out.str();
