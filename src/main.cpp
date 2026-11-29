@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -740,6 +741,69 @@ int32_t TruncRem(int32_t a, int32_t b) {
   return static_cast<int32_t>(static_cast<int64_t>(a) % static_cast<int64_t>(b));
 }
 
+// ------------------------------------------------------- call graph helpers --
+
+void CollectCalls(const Expr &e, std::set<std::string> &out);
+void CollectCalls(const Block &b, std::set<std::string> &out);
+void CollectCalls(const Stmt &s, std::set<std::string> &out);
+
+void CollectCalls(const Expr &e, std::set<std::string> &out) {
+  switch (e.kind) {
+    case Expr::Kind::Call:
+      out.insert(e.name);
+      for (const auto &a : e.args) CollectCalls(*a, out);
+      return;
+    case Expr::Kind::Unary:
+      CollectCalls(*e.lhs, out);
+      return;
+    case Expr::Kind::Binary:
+      CollectCalls(*e.lhs, out);
+      CollectCalls(*e.rhs, out);
+      return;
+    default:
+      return;
+  }
+}
+
+void CollectCalls(const Stmt &s, std::set<std::string> &out) {
+  if (s.expr) CollectCalls(*s.expr, out);
+  if (s.block) CollectCalls(*s.block, out);
+  if (s.then_stmt) CollectCalls(*s.then_stmt, out);
+  if (s.else_stmt) CollectCalls(*s.else_stmt, out);
+  if (s.body_stmt) CollectCalls(*s.body_stmt, out);
+}
+
+void CollectCalls(const Block &b, std::set<std::string> &out) {
+  for (const Stmt &s : b.items) CollectCalls(s, out);
+}
+
+// Emits callees before callers so that Koopa IR never references a function
+// before it is defined.
+std::vector<const FuncDef *> OrderFunctions(const Program &p) {
+  std::map<std::string, const FuncDef *> by_name;
+  for (const FuncDef &f : p.funcs) by_name[f.name] = &f;
+
+  std::vector<const FuncDef *> order;
+  std::set<std::string> done, active;
+
+  std::function<void(const FuncDef *)> visit = [&](const FuncDef *f) {
+    if (done.count(f->name) || active.count(f->name)) return;
+    active.insert(f->name);
+    std::set<std::string> calls;
+    if (f->body) CollectCalls(*f->body, calls);
+    for (const std::string &c : calls) {
+      const auto it = by_name.find(c);
+      if (it != by_name.end()) visit(it->second);
+    }
+    active.erase(f->name);
+    done.insert(f->name);
+    order.push_back(f);
+  };
+
+  for (const FuncDef &f : p.funcs) visit(&f);
+  return order;
+}
+
 // ------------------------------------------------------------- koopa output --
 
 struct KoopaSym {
@@ -763,8 +827,8 @@ class KoopaGen {
     }
 
     std::ostringstream body;
-    for (const FuncDef &f : p.funcs) {
-      if (!f.is_proto) body << GenFunction(f);
+    for (const FuncDef *f : OrderFunctions(p)) {
+      if (!f->is_proto) body << GenFunction(*f);
     }
 
     std::ostringstream out;
@@ -1209,8 +1273,8 @@ class RiscvGen {
       out << "  .word " << (g.has_init ? g.init : 0) << "\n";
     }
     out << "  .text\n";
-    for (const FuncDef &f : p.funcs) {
-      if (!f.is_proto) out << GenFunction(f);
+    for (const FuncDef *f : OrderFunctions(p)) {
+      if (!f->is_proto) out << GenFunction(*f);
     }
     return out.str();
   }
@@ -1234,16 +1298,29 @@ class RiscvGen {
     os_buf_.clear();
 
     scopes_.emplace_back();
+    std::vector<int> param_offsets;
     for (std::size_t i = 0; i < f.params.size(); ++i) {
       RiscvSym sym;
       sym.offset = slots_++ * 4;
       scopes_.back()[f.params[i]] = sym;
-      os_buf_ << "  sw a" << i << ", " << sym.offset << "(s0)\n";
+      param_offsets.push_back(sym.offset);
     }
     GenBlock(*f.body, /*new_scope=*/false);
     os_buf_ << "  j .Lret_" << f.name << "\n";
 
     const int frame = ((slots_ * 4) + 15) / 16 * 16;
+
+    std::ostringstream pstore;
+    for (std::size_t i = 0; i < param_offsets.size(); ++i) {
+      if (i < 8) {
+        pstore << "  sw a" << i << ", " << param_offsets[i] << "(s0)\n";
+      } else {
+        // extra arguments live on the caller's stack, right above our frame
+        pstore << "  lw t0, " << (32 + frame + 4 * static_cast<int>(i - 8))
+               << "(s0)\n";
+        pstore << "  sw t0, " << param_offsets[i] << "(s0)\n";
+      }
+    }
     std::ostringstream out;
     out << "  .globl " << f.name << "\n";
     out << f.name << ":\n";
@@ -1253,6 +1330,7 @@ class RiscvGen {
     out << "  sw s1, 20(sp)\n";
     if (frame > 0) out << "  addi sp, sp, -" << frame << "\n";
     out << "  mv s0, sp\n";
+    out << pstore.str();
     out << os_buf_.str();
     out << ".Lret_" << f.name << ":\n";
     out << "  mv sp, s0\n";
@@ -1462,16 +1540,31 @@ class RiscvGen {
         return;
       }
       case Expr::Kind::Call: {
-        for (const auto &a : e.args) {
-          GenExpr(*a);
-          Push();
-        }
-        for (int i = static_cast<int>(e.args.size()) - 1; i >= 0; --i) {
-          PopTo("a" + std::to_string(i));
-        }
+        const int n = static_cast<int>(e.args.size());
+        const int nreg = n < 8 ? n : 8;
+        const int nstack = n - nreg;
+
         os_buf_ << "  andi s1, sp, 15\n";
         os_buf_ << "  sub sp, sp, s1\n";
+
+        // register arguments, evaluated left to right
+        for (int i = 0; i < nreg; ++i) {
+          GenExpr(*e.args[i]);
+          Push();
+        }
+        // stack arguments go below them (arg8 ends up at 0(sp))
+        for (int i = nreg; i < n; ++i) {
+          GenExpr(*e.args[i]);
+          Push();
+        }
+        // register arguments now sit above the stack arguments
+        for (int i = 0; i < nreg; ++i) {
+          const int off = nstack * 4 + (nreg - 1 - i) * 4;
+          os_buf_ << "  lw a" << i << ", " << off << "(sp)\n";
+        }
+        if (nreg > 0) os_buf_ << "  addi sp, sp, " << nreg * 4 << "\n";
         os_buf_ << "  call " << e.name << "\n";
+        if (nstack > 0) os_buf_ << "  addi sp, sp, " << nstack * 4 << "\n";
         os_buf_ << "  add sp, sp, s1\n";
         return;
       }
