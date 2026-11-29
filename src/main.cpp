@@ -27,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -44,6 +45,8 @@ enum class Tok {
   If,
   Else,
   While,
+  Break,
+  Continue,
   Ident,
   Num,
   LParen,
@@ -96,6 +99,10 @@ class Lexer {
           out.push_back(Token{Tok::Else, 0, id, line_});
         } else if (id == "while") {
           out.push_back(Token{Tok::While, 0, id, line_});
+        } else if (id == "break") {
+          out.push_back(Token{Tok::Break, 0, id, line_});
+        } else if (id == "continue") {
+          out.push_back(Token{Tok::Continue, 0, id, line_});
         } else {
           out.push_back(Token{Tok::Ident, 0, id, line_});
         }
@@ -289,7 +296,7 @@ struct Expr {
 struct Block;
 
 struct Stmt {
-  enum class Kind { Decl, Assign, Return, ExprStmt, Block, If, While } kind;
+  enum class Kind { Decl, Assign, Return, ExprStmt, Block, If, While, Break, Continue } kind;
   bool is_const = false;
   std::string name;
   std::unique_ptr<Expr> expr;
@@ -424,6 +431,20 @@ class Parser {
       s.expr = ParseExp();
       Expect(Tok::RParen, "')'");
       s.body_stmt = std::make_unique<Stmt>(ParseStmt());
+      return s;
+    }
+    if (Peek().kind == Tok::Break) {
+      ++i_;
+      Expect(Tok::Semi, "';'");
+      Stmt s;
+      s.kind = Stmt::Kind::Break;
+      return s;
+    }
+    if (Peek().kind == Tok::Continue) {
+      ++i_;
+      Expect(Tok::Semi, "';'");
+      Stmt s;
+      s.kind = Stmt::Kind::Continue;
       return s;
     }
     if (Peek().kind == Tok::Return) {
@@ -689,6 +710,14 @@ class KoopaGen {
       case Stmt::Kind::Block:
         GenBlock(*s.block, /*new_scope=*/true);
         return;
+      case Stmt::Kind::Break:
+        if (loops_.empty()) throw CompileError("'break' outside a loop");
+        Term("jump " + Ref(loops_.back().second));
+        return;
+      case Stmt::Kind::Continue:
+        if (loops_.empty()) throw CompileError("'continue' outside a loop");
+        Term("jump " + Ref(loops_.back().first));
+        return;
       case Stmt::Kind::If: {
         const std::string cond = GenExpr(*s.expr);
         const int then_b = NewBlock();
@@ -715,8 +744,10 @@ class KoopaGen {
         Switch(cond_b);
         const std::string cond = GenExpr(*s.expr);
         Term("br " + cond + ", " + Ref(body_b) + ", " + Ref(end_b));
+        loops_.push_back({cond_b, end_b});
         Switch(body_b);
         GenStmt(*s.body_stmt);
+        loops_.pop_back();
         if (Open()) Term("jump " + Ref(cond_b));
         Switch(end_b);
         return;
@@ -842,6 +873,7 @@ class KoopaGen {
   }
 
   std::vector<BB> blocks_;
+  std::vector<std::pair<int, int>> loops_;
   int cur_ = -1;
   int next_block_ = 0;
   std::vector<std::string> entry_allocs_;
@@ -930,6 +962,14 @@ class RiscvGen {
       case Stmt::Kind::Block:
         GenBlock(*s.block, /*new_scope=*/true);
         return;
+      case Stmt::Kind::Break:
+        if (loops_.empty()) throw CompileError("'break' outside a loop");
+        os_ << "  j " << loops_.back().second << "\n";
+        return;
+      case Stmt::Kind::Continue:
+        if (loops_.empty()) throw CompileError("'continue' outside a loop");
+        os_ << "  j " << loops_.back().first << "\n";
+        return;
       case Stmt::Kind::If: {
         const int id = label_++;
         const std::string lelse = ".Lelse" + std::to_string(id);
@@ -956,7 +996,9 @@ class RiscvGen {
         os_ << lcond << ":\n";
         GenExpr(*s.expr);
         os_ << "  beqz a0, " << lend << "\n";
+        loops_.push_back({lcond, lend});
         GenStmt(*s.body_stmt);
+        loops_.pop_back();
         os_ << "  j " << lcond << "\n";
         os_ << lend << ":\n";
         return;
@@ -1090,6 +1132,7 @@ class RiscvGen {
   }
 
   std::vector<std::map<std::string, RiscvSym>> scopes_;
+  std::vector<std::pair<std::string, std::string>> loops_;
   std::ostringstream os_;
   int slots_ = 0;
   int label_ = 0;
