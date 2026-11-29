@@ -855,6 +855,10 @@ class KoopaGen {
     blocks_.clear();
     scopes_.clear();
     used_allocs_.clear();
+    // Koopa IR forbids a local symbol from sharing a name with a global one,
+    // so local allocas must be renamed around globals and functions.
+    for (const auto &g : globals_var_) used_allocs_.insert(g);
+    for (const auto &f2 : funcs_) used_allocs_.insert(f2.first);
     entry_allocs_.clear();
     param_stores_.clear();
     loops_.clear();
