@@ -406,6 +406,7 @@ class Parser {
         g.has_init = true;
         g.init = EvalGlobalConst(init_expr);
       }
+      if (g.is_const) global_consts_[g.name] = g.init;
       p.globals.push_back(g);
       if (!Accept(Tok::Comma)) break;
     }
@@ -795,6 +796,7 @@ class KoopaGen {
     loops_.clear();
     next_val_ = 0;
     next_block_ = 0;
+    sc_counter_ = 0;
     cur_ = -1;
     cur_func_ = f.name;
 
@@ -997,6 +999,30 @@ class KoopaGen {
     return name;
   }
 
+  // Short-circuit evaluation of && / ||: the right operand runs in its own
+  // block, and a temporary holds the result.
+  std::string GenShortCircuit(const Expr &e, bool is_and) {
+    const std::string tmp = "@sc" + std::to_string(sc_counter_++);
+    entry_allocs_.push_back(tmp + " = alloc i32");
+    const std::string l = GenExpr(*e.lhs);
+    const std::string c = Emit("ne " + l + ", 0");
+    const int rhs_b = NewBlock();
+    const int short_b = NewBlock();
+    const int end_b = NewBlock();
+    Term("br " + c + ", " + Ref(is_and ? rhs_b : short_b) + ", " +
+         Ref(is_and ? short_b : rhs_b));
+    Switch(rhs_b);
+    const std::string r = GenExpr(*e.rhs);
+    const std::string rv = Emit("ne " + r + ", 0");
+    EmitLine("store " + rv + ", " + tmp);
+    Term("jump " + Ref(end_b));
+    Switch(short_b);
+    EmitLine(std::string("store ") + (is_and ? "0" : "1") + ", " + tmp);
+    Term("jump " + Ref(end_b));
+    Switch(end_b);
+    return Emit("load " + tmp);
+  }
+
   int32_t EvalConst(const Expr &e) const {
     switch (e.kind) {
       case Expr::Kind::Num:
@@ -1067,6 +1093,8 @@ class KoopaGen {
         return Emit("eq " + v + ", 0");
       }
       case Expr::Kind::Binary: {
+        if (e.op == BinOp::LAnd) return GenShortCircuit(e, true);
+        if (e.op == BinOp::LOr) return GenShortCircuit(e, false);
         const std::string l = GenExpr(*e.lhs);
         const std::string r = GenExpr(*e.rhs);
         switch (e.op) {
@@ -1108,7 +1136,7 @@ class KoopaGen {
       throw CompileError("call to undefined function '" + name + "'");
     }
     if (!defined_.count(name)) {
-      decls_.insert("decl @" + name + "(" + RepeatI32(f->second.nparams) + ")");
+      decls_.insert(DeclText(name, f->second));
     }
     return f->second;
   }
@@ -1120,6 +1148,12 @@ class KoopaGen {
       s += "i32";
     }
     return s;
+  }
+
+  static std::string DeclText(const std::string &name, const FuncSig &sig) {
+    std::string d = "decl @" + name + "(" + RepeatI32(sig.nparams) + ")";
+    if (!sig.is_void) d += ": i32";
+    return d;
   }
 
   std::vector<BB> blocks_;
@@ -1137,6 +1171,7 @@ class KoopaGen {
   int cur_ = -1;
   int next_block_ = 0;
   int next_val_ = 0;
+  int sc_counter_ = 0;
 };
 
 // ------------------------------------------------------------ riscv output --
@@ -1385,6 +1420,21 @@ class RiscvGen {
     throw CompileError("internal error: cannot fold expression");
   }
 
+  void GenShortCircuit(const Expr &e) {
+    const int id = label_++;
+    const std::string lshort = ".Lsc" + std::to_string(id);
+    const std::string lend = ".Lscend" + std::to_string(id);
+    const bool is_and = (e.op == BinOp::LAnd);
+    GenExpr(*e.lhs);
+    os_buf_ << (is_and ? "  beqz a0, " : "  bnez a0, ") << lshort << "\n";
+    GenExpr(*e.rhs);
+    os_buf_ << "  snez a0, a0\n";
+    os_buf_ << "  j " << lend << "\n";
+    os_buf_ << lshort << ":\n";
+    os_buf_ << "  li a0, " << (is_and ? 0 : 1) << "\n";
+    os_buf_ << lend << ":\n";
+  }
+
   void Push() {
     os_buf_ << "  addi sp, sp, -4\n";
     os_buf_ << "  sw a0, 0(sp)\n";
@@ -1432,6 +1482,11 @@ class RiscvGen {
         return;
       case Expr::Kind::Binary:
         break;
+    }
+
+    if (e.op == BinOp::LAnd || e.op == BinOp::LOr) {
+      GenShortCircuit(e);
+      return;
     }
 
     GenExpr(*e.lhs);
