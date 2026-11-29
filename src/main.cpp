@@ -41,6 +41,9 @@ enum class Tok {
   Int,
   Const,
   Return,
+  If,
+  Else,
+  While,
   Ident,
   Num,
   LParen,
@@ -87,6 +90,12 @@ class Lexer {
           out.push_back(Token{Tok::Const, 0, id, line_});
         } else if (id == "return") {
           out.push_back(Token{Tok::Return, 0, id, line_});
+        } else if (id == "if") {
+          out.push_back(Token{Tok::If, 0, id, line_});
+        } else if (id == "else") {
+          out.push_back(Token{Tok::Else, 0, id, line_});
+        } else if (id == "while") {
+          out.push_back(Token{Tok::While, 0, id, line_});
         } else {
           out.push_back(Token{Tok::Ident, 0, id, line_});
         }
@@ -280,11 +289,14 @@ struct Expr {
 struct Block;
 
 struct Stmt {
-  enum class Kind { Decl, Assign, Return, ExprStmt, Block } kind;
+  enum class Kind { Decl, Assign, Return, ExprStmt, Block, If, While } kind;
   bool is_const = false;
   std::string name;
   std::unique_ptr<Expr> expr;
   std::unique_ptr<Block> block;
+  std::unique_ptr<Stmt> then_stmt;
+  std::unique_ptr<Stmt> else_stmt;
+  std::unique_ptr<Stmt> body_stmt;
 };
 
 struct Block {
@@ -390,6 +402,30 @@ class Parser {
   }
 
   Stmt ParseStmt() {
+    if (Peek().kind == Tok::If) {
+      ++i_;
+      Expect(Tok::LParen, "'('");
+      Stmt s;
+      s.kind = Stmt::Kind::If;
+      s.expr = ParseExp();
+      Expect(Tok::RParen, "')'");
+      s.then_stmt = std::make_unique<Stmt>(ParseStmt());
+      if (Peek().kind == Tok::Else) {
+        ++i_;
+        s.else_stmt = std::make_unique<Stmt>(ParseStmt());
+      }
+      return s;
+    }
+    if (Peek().kind == Tok::While) {
+      ++i_;
+      Expect(Tok::LParen, "'('");
+      Stmt s;
+      s.kind = Stmt::Kind::While;
+      s.expr = ParseExp();
+      Expect(Tok::RParen, "')'");
+      s.body_stmt = std::make_unique<Stmt>(ParseStmt());
+      return s;
+    }
     if (Peek().kind == Tok::Return) {
       ++i_;
       Stmt s;
@@ -555,23 +591,58 @@ struct KoopaSym {
 class KoopaGen {
  public:
   std::string Run(const Program &p) {
+    blocks_.push_back(BB{"entry", {}, false});
+    cur_ = 0;
     scopes_.emplace_back();
     GenBlock(*p.body, /*new_scope=*/false);
-    if (!terminated_) body_.push_back("ret 0");
+    if (Open()) blocks_[cur_].lines.push_back("ret 0");
+
+    std::vector<std::string> entry = entry_allocs_;
+    entry.insert(entry.end(), blocks_[0].lines.begin(), blocks_[0].lines.end());
 
     std::ostringstream os;
     os << "fun @main(): i32 {\n";
-    os << "%entry:\n";
-    for (const std::string &line : body_) os << "  " << line << "\n";
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+      os << "%" << blocks_[i].name << ":\n";
+      const std::vector<std::string> &lines = (i == 0) ? entry : blocks_[i].lines;
+      for (const std::string &l : lines) os << "  " << l << "\n";
+    }
     os << "}\n";
     return os.str();
   }
 
  private:
+  struct BB {
+    std::string name;
+    std::vector<std::string> lines;
+    bool closed;
+  };
+
+  int NewBlock() {
+    blocks_.push_back(BB{"bb" + std::to_string(next_block_++), {}, false});
+    return static_cast<int>(blocks_.size()) - 1;
+  }
+  bool Open() const { return cur_ >= 0 && !blocks_[cur_].closed; }
+  void Switch(int b) { cur_ = b; }
+  void EnsureOpen() {
+    if (!Open()) Switch(NewBlock());
+  }
+  std::string Ref(int b) const { return "%" + blocks_[b].name; }
+
+  void EmitLine(const std::string &text) {
+    EnsureOpen();
+    blocks_[cur_].lines.push_back(text);
+  }
+  void Term(const std::string &text) {
+    EnsureOpen();
+    blocks_[cur_].lines.push_back(text);
+    blocks_[cur_].closed = true;
+  }
+
   void GenBlock(const Block &b, bool new_scope) {
     if (new_scope) scopes_.emplace_back();
     for (const Stmt &s : b.items) {
-      if (terminated_) break;
+      if (!Open()) break;
       GenStmt(s);
     }
     if (new_scope) scopes_.pop_back();
@@ -587,13 +658,13 @@ class KoopaGen {
           scopes_.back()[s.name] = sym;
         } else {
           KoopaSym sym;
-          sym.is_const = false;
           sym.alloc = NewAlloc(s.name);
           scopes_.back()[s.name] = sym;
-          body_.push_back(sym.alloc + " = alloc i32");
+          // alloca must live in the entry block
+          entry_allocs_.push_back(sym.alloc + " = alloc i32");
           if (s.expr) {
             const std::string v = GenExpr(*s.expr);
-            body_.push_back("store " + v + ", " + sym.alloc);
+            EmitLine("store " + v + ", " + sym.alloc);
           }
         }
         return;
@@ -604,13 +675,12 @@ class KoopaGen {
           throw CompileError("cannot assign to constant '" + s.name + "'");
         }
         const std::string v = GenExpr(*s.expr);
-        body_.push_back("store " + v + ", " + sym.alloc);
+        EmitLine("store " + v + ", " + sym.alloc);
         return;
       }
       case Stmt::Kind::Return: {
         const std::string v = GenExpr(*s.expr);
-        body_.push_back("ret " + v);
-        terminated_ = true;
+        Term("ret " + v);
         return;
       }
       case Stmt::Kind::ExprStmt:
@@ -619,6 +689,38 @@ class KoopaGen {
       case Stmt::Kind::Block:
         GenBlock(*s.block, /*new_scope=*/true);
         return;
+      case Stmt::Kind::If: {
+        const std::string cond = GenExpr(*s.expr);
+        const int then_b = NewBlock();
+        const int else_b = s.else_stmt ? NewBlock() : -1;
+        const int end_b = NewBlock();
+        Term("br " + cond + ", " + Ref(then_b) + ", " +
+             (else_b >= 0 ? Ref(else_b) : Ref(end_b)));
+        Switch(then_b);
+        GenStmt(*s.then_stmt);
+        if (Open()) Term("jump " + Ref(end_b));
+        if (else_b >= 0) {
+          Switch(else_b);
+          GenStmt(*s.else_stmt);
+          if (Open()) Term("jump " + Ref(end_b));
+        }
+        Switch(end_b);
+        return;
+      }
+      case Stmt::Kind::While: {
+        const int cond_b = NewBlock();
+        const int body_b = NewBlock();
+        const int end_b = NewBlock();
+        Term("jump " + Ref(cond_b));
+        Switch(cond_b);
+        const std::string cond = GenExpr(*s.expr);
+        Term("br " + cond + ", " + Ref(body_b) + ", " + Ref(end_b));
+        Switch(body_b);
+        GenStmt(*s.body_stmt);
+        if (Open()) Term("jump " + Ref(cond_b));
+        Switch(end_b);
+        return;
+      }
     }
   }
 
@@ -642,7 +744,7 @@ class KoopaGen {
 
   std::string Emit(const std::string &text) {
     const std::string name = NewValue();
-    body_.push_back(name + " = " + text);
+    EmitLine(name + " = " + text);
     return name;
   }
 
@@ -713,8 +815,8 @@ class KoopaGen {
           case BinOp::Rem: {
             // Avoid `rem`: the judge's IR->assembly stage fails on it.
             const std::string q = Emit("div " + l + ", " + r);
-            const std::string p = Emit("mul " + q + ", " + r);
-            return Emit("sub " + l + ", " + p);
+            const std::string pr = Emit("mul " + q + ", " + r);
+            return Emit("sub " + l + ", " + pr);
           }
           case BinOp::Lt: return Emit("lt " + l + ", " + r);
           case BinOp::Gt: return Emit("gt " + l + ", " + r);
@@ -739,11 +841,13 @@ class KoopaGen {
     throw CompileError("internal error: unsupported expression");
   }
 
+  std::vector<BB> blocks_;
+  int cur_ = -1;
+  int next_block_ = 0;
+  std::vector<std::string> entry_allocs_;
   std::vector<std::map<std::string, KoopaSym>> scopes_;
-  std::vector<std::string> body_;
   std::set<std::string> used_allocs_;
   int next_ = 0;
-  bool terminated_ = false;
 };
 
 // ------------------------------------------------------------ riscv output --
@@ -759,7 +863,7 @@ class RiscvGen {
   std::string Run(const Program &p) {
     scopes_.emplace_back();
     GenBlock(*p.body, /*new_scope=*/false);
-    if (!terminated_) os_ << "  j .Lret\n";
+    os_ << "  j .Lret\n";
 
     const int frame = ((slots_ * 4) + 15) / 16 * 16;
     std::ostringstream out;
@@ -785,10 +889,7 @@ class RiscvGen {
  private:
   void GenBlock(const Block &b, bool new_scope) {
     if (new_scope) scopes_.emplace_back();
-    for (const Stmt &s : b.items) {
-      if (terminated_) break;
-      GenStmt(s);
-    }
+    for (const Stmt &s : b.items) GenStmt(s);
     if (new_scope) scopes_.pop_back();
   }
 
@@ -822,7 +923,6 @@ class RiscvGen {
       case Stmt::Kind::Return:
         GenExpr(*s.expr);
         os_ << "  j .Lret\n";
-        terminated_ = true;
         return;
       case Stmt::Kind::ExprStmt:
         if (s.expr) GenExpr(*s.expr);
@@ -830,6 +930,37 @@ class RiscvGen {
       case Stmt::Kind::Block:
         GenBlock(*s.block, /*new_scope=*/true);
         return;
+      case Stmt::Kind::If: {
+        const int id = label_++;
+        const std::string lelse = ".Lelse" + std::to_string(id);
+        const std::string lend = ".Lend" + std::to_string(id);
+        GenExpr(*s.expr);
+        if (s.else_stmt) {
+          os_ << "  beqz a0, " << lelse << "\n";
+          GenStmt(*s.then_stmt);
+          os_ << "  j " << lend << "\n";
+          os_ << lelse << ":\n";
+          GenStmt(*s.else_stmt);
+          os_ << lend << ":\n";
+        } else {
+          os_ << "  beqz a0, " << lend << "\n";
+          GenStmt(*s.then_stmt);
+          os_ << lend << ":\n";
+        }
+        return;
+      }
+      case Stmt::Kind::While: {
+        const int id = label_++;
+        const std::string lcond = ".Lcond" + std::to_string(id);
+        const std::string lend = ".Lend" + std::to_string(id);
+        os_ << lcond << ":\n";
+        GenExpr(*s.expr);
+        os_ << "  beqz a0, " << lend << "\n";
+        GenStmt(*s.body_stmt);
+        os_ << "  j " << lcond << "\n";
+        os_ << lend << ":\n";
+        return;
+      }
     }
   }
 
@@ -961,7 +1092,7 @@ class RiscvGen {
   std::vector<std::map<std::string, RiscvSym>> scopes_;
   std::ostringstream os_;
   int slots_ = 0;
-  bool terminated_ = false;
+  int label_ = 0;
 };
 
 // ------------------------------------------------------------------- main ---
