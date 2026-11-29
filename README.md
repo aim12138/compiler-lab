@@ -19,7 +19,7 @@ make clean
 ./compiler -riscv input.c -o output.S       # SysY -> RISC-V 汇编
 ```
 
-## 支持的语法（Lv1–Lv7 范围）
+## 支持的语法（Lv1–Lv8 范围）
 
 ```c
 int main() {
@@ -32,7 +32,7 @@ int main() {
 }
 ```
 
-- 函数：`int main()`（也接受 `int main(void)`）
+- 函数：`int f(int a, int b)`、`void f(...)`、函数原型 `int f(int);`，支持递归与任意个数参数（RISC-V 下前 8 个走寄存器、其余走栈）
 - 语句：`return <表达式>;`、赋值 `x = <表达式>;`、表达式语句、空语句 `;`、语句块 `{ ... }`
 - 控制流（Lv6/Lv7）：`if (c) s [else s]`、`while (c) s`、`break;`、`continue;`
 - 声明（Lv4）：`const int` 常量（编译期折叠）、`int` 变量，支持逗号分隔的多个定义符
@@ -61,6 +61,12 @@ int main() {
 控制流（Lv6/Lv7）：Koopa IR 用基本块 + `br`/`jump` 实现，`alloc` 统一提升到
 `%entry` 块；RISC-V 用标签 + `beqz`/`j` 实现，`break`/`continue` 通过循环上下文
 栈解析到对应的结束块/条件块。
+
+函数与全局变量（Lv8）：全局变量生成 `global @x = alloc i32, <init>`（RISC-V 落在
+`.data` 段），函数按「被调用者在前」排序，库函数（`getint`/`putint`/`putch`/`getch`/
+`starttime`/`stoptime`）按需生成 `decl`。注意 Koopa IR 禁止局部符号与全局符号同名，
+因此局部 `alloc` 会围绕全局名自动换名（`@a` → `@a_1`）。`&&`/`||` 采用短路求值
+（基本块 + 临时变量 / 标签跳转），保证带副作用的右操作数不会误执行。
 
 ## 输出示例
 
