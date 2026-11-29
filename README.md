@@ -19,7 +19,7 @@ make clean
 ./compiler -riscv input.c -o output.S       # SysY -> RISC-V 汇编
 ```
 
-## 支持的语法（Lv1–Lv5 范围）
+## 支持的语法（Lv1–Lv7 范围）
 
 ```c
 int main() {
@@ -34,6 +34,7 @@ int main() {
 
 - 函数：`int main()`（也接受 `int main(void)`）
 - 语句：`return <表达式>;`、赋值 `x = <表达式>;`、表达式语句、空语句 `;`、语句块 `{ ... }`
+- 控制流（Lv6/Lv7）：`if (c) s [else s]`、`while (c) s`、`break;`、`continue;`
 - 声明（Lv4）：`const int` 常量（编译期折叠）、`int` 变量，支持逗号分隔的多个定义符
 - 字面量：十进制、八进制（前导 `0`）、十六进制（`0x` / `0X`）
 - 表达式（Lv3）：
@@ -56,6 +57,10 @@ int main() {
 作用域（Lv5）：语句块 `{ ... }` 形成嵌套作用域，内层同名变量遮蔽外层（IR 中
 自动改名 `@a` / `@a_1`，汇编中各自独立栈槽），块结束后内层名字不再可见；
 常量同样参与遮蔽。
+
+控制流（Lv6/Lv7）：Koopa IR 用基本块 + `br`/`jump` 实现，`alloc` 统一提升到
+`%entry` 块；RISC-V 用标签 + `beqz`/`j` 实现，`break`/`continue` 通过循环上下文
+栈解析到对应的结束块/条件块。
 
 ## 输出示例
 
