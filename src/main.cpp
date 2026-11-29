@@ -1,19 +1,13 @@
-// SysY (Lv1-Lv4 subset) -> Koopa IR / RISC-V assembly
+// SysY (Lv1-Lv8 subset) -> Koopa IR / RISC-V assembly
 //
 // Usage: compiler <mode> <input> -o <output>
 //   -koopa : SysY -> Koopa IR
 //   -riscv : SysY -> RISC-V assembly
 //   -perf  : treated like -riscv
 //
-// Lv1-Lv3: main function, return statements and constant expressions.
-// Lv4:     const / int declarations, local variables, assignment, blocks.
-//
-//   int main() {
-//     const int k = 3;
-//     int a = 1 + 2 * k;
-//     a = a - 1;
-//     return a % 3;
-//   }
+// Supported: main/functions (int/void), parameters, calls, recursion,
+// global variables and constants, local variables, blocks and scoping,
+// if/else, while/break/continue, and the full Lv3 expression set.
 
 #include <cctype>
 #include <cstdint>
@@ -47,6 +41,7 @@ enum class Tok {
   While,
   Break,
   Continue,
+  Void,
   Ident,
   Num,
   LParen,
@@ -87,25 +82,7 @@ class Lexer {
                 src_[pos_] == '_')) {
           id.push_back(src_[pos_++]);
         }
-        if (id == "int") {
-          out.push_back(Token{Tok::Int, 0, id, line_});
-        } else if (id == "const") {
-          out.push_back(Token{Tok::Const, 0, id, line_});
-        } else if (id == "return") {
-          out.push_back(Token{Tok::Return, 0, id, line_});
-        } else if (id == "if") {
-          out.push_back(Token{Tok::If, 0, id, line_});
-        } else if (id == "else") {
-          out.push_back(Token{Tok::Else, 0, id, line_});
-        } else if (id == "while") {
-          out.push_back(Token{Tok::While, 0, id, line_});
-        } else if (id == "break") {
-          out.push_back(Token{Tok::Break, 0, id, line_});
-        } else if (id == "continue") {
-          out.push_back(Token{Tok::Continue, 0, id, line_});
-        } else {
-          out.push_back(Token{Tok::Ident, 0, id, line_});
-        }
+        out.push_back(Token{KeywordKind(id), 0, id, line_});
       } else if (std::isdigit(static_cast<unsigned char>(c))) {
         out.push_back(Token{Tok::Num, ReadNumber(), "", line_});
       } else if (c == '(' || c == ')' || c == '{' || c == '}') {
@@ -131,6 +108,19 @@ class Lexer {
   }
 
  private:
+  static Tok KeywordKind(const std::string &id) {
+    if (id == "int") return Tok::Int;
+    if (id == "const") return Tok::Const;
+    if (id == "return") return Tok::Return;
+    if (id == "if") return Tok::If;
+    if (id == "else") return Tok::Else;
+    if (id == "while") return Tok::While;
+    if (id == "break") return Tok::Break;
+    if (id == "continue") return Tok::Continue;
+    if (id == "void") return Tok::Void;
+    return Tok::Ident;
+  }
+
   void SkipTrivia() {
     for (;;) {
       while (pos_ < src_.size() &&
@@ -255,13 +245,14 @@ enum class BinOp {
 };
 
 struct Expr {
-  enum class Kind { Num, Var, Unary, Binary } kind;
+  enum class Kind { Num, Var, Call, Unary, Binary } kind;
   int32_t value = 0;
-  std::string name;           // Var
-  char uop = 0;               // Unary
-  BinOp op = BinOp::Add;      // Binary
+  std::string name;
+  char uop = 0;
+  BinOp op = BinOp::Add;
   std::unique_ptr<Expr> lhs;
   std::unique_ptr<Expr> rhs;
+  std::vector<std::unique_ptr<Expr>> args;
 
   static std::unique_ptr<Expr> Num(int32_t v) {
     auto e = std::make_unique<Expr>();
@@ -272,6 +263,12 @@ struct Expr {
   static std::unique_ptr<Expr> Var(std::string n) {
     auto e = std::make_unique<Expr>();
     e->kind = Kind::Var;
+    e->name = std::move(n);
+    return e;
+  }
+  static std::unique_ptr<Expr> Call(std::string n) {
+    auto e = std::make_unique<Expr>();
+    e->kind = Kind::Call;
     e->name = std::move(n);
     return e;
   }
@@ -310,8 +307,29 @@ struct Block {
   std::vector<Stmt> items;
 };
 
-struct Program {
+struct FuncSig {
+  bool is_void = false;
+  int nparams = 0;
+};
+
+struct FuncDef {
+  bool is_void = false;
+  bool is_proto = false;
+  std::string name;
+  std::vector<std::string> params;
   std::unique_ptr<Block> body;
+};
+
+struct GlobalVar {
+  bool is_const = false;
+  std::string name;
+  bool has_init = false;
+  int32_t init = 0;
+};
+
+struct Program {
+  std::vector<GlobalVar> globals;
+  std::vector<FuncDef> funcs;
 };
 
 // ------------------------------------------------------------------ parser --
@@ -321,19 +339,18 @@ class Parser {
   explicit Parser(std::vector<Token> toks) : toks_(std::move(toks)) {}
 
   Program ParseProgram() {
-    Expect(Tok::Int, "'int'");
-    if (Peek().kind != Tok::Ident) Fail("expected function name");
-    const std::string fn = Peek().text;
-    ++i_;
-    Expect(Tok::LParen, "'('");
-    if (Peek().kind == Tok::Ident && Peek().text == "void") ++i_;
-    Expect(Tok::RParen, "')'");
-    if (fn != "main") {
-      throw CompileError("only 'main' is supported so far, found '" + fn + "'");
-    }
     Program p;
-    p.body = ParseBlock();
-    if (Peek().kind != Tok::End) Fail("unexpected trailing tokens");
+    while (Peek().kind != Tok::End) {
+      if (Peek().kind == Tok::Const ||
+          (Peek().kind == Tok::Int && Peek(1).kind != Tok::Ident) ||
+          (Peek().kind == Tok::Int && Peek(2).kind != Tok::LParen)) {
+        ParseGlobalDecl(p);
+      } else if (Peek().kind == Tok::Int || Peek().kind == Tok::Void) {
+        p.funcs.push_back(ParseFuncDef());
+      } else {
+        Fail("expected a declaration or function definition");
+      }
+    }
     return p;
   }
 
@@ -344,8 +361,7 @@ class Parser {
   }
 
   void Fail(const std::string &what) const {
-    const Token &t = Peek();
-    throw CompileError(what + " at line " + std::to_string(t.line));
+    throw CompileError(what + " at line " + std::to_string(Peek().line));
   }
 
   bool Accept(Tok k) {
@@ -371,6 +387,115 @@ class Parser {
   std::string ExpectIdent(const char *what) {
     if (Peek().kind != Tok::Ident) Fail(std::string("expected ") + what);
     return toks_[i_++].text;
+  }
+
+  void ParseGlobalDecl(Program &p) {
+    const bool is_const = Accept(Tok::Const);
+    Expect(Tok::Int, "'int'");
+    for (;;) {
+      GlobalVar g;
+      g.is_const = is_const;
+      g.name = ExpectIdent("identifier");
+      if (is_const) {
+        Expect(Tok::Assign, "'='");
+        Expr const_expr = ParseExpTree();
+        g.has_init = true;
+        g.init = EvalGlobalConst(const_expr);
+      } else if (Accept(Tok::Assign)) {
+        Expr init_expr = ParseExpTree();
+        g.has_init = true;
+        g.init = EvalGlobalConst(init_expr);
+      }
+      p.globals.push_back(g);
+      if (!Accept(Tok::Comma)) break;
+    }
+    Expect(Tok::Semi, "';'");
+  }
+
+  // Parses an expression into a standalone tree (used for global initialisers,
+  // where the caller takes ownership).
+  Expr ParseExpTree() {
+    std::unique_ptr<Expr> e = ParseExp();
+    Expr copy;
+    copy.kind = e->kind;
+    copy.value = e->value;
+    copy.name = e->name;
+    copy.uop = e->uop;
+    copy.op = e->op;
+    copy.lhs = std::move(e->lhs);
+    copy.rhs = std::move(e->rhs);
+    copy.args = std::move(e->args);
+    return copy;
+  }
+
+  int32_t EvalGlobalConst(const Expr &e) {
+    switch (e.kind) {
+      case Expr::Kind::Num:
+        return e.value;
+      case Expr::Kind::Var: {
+        const auto f = global_consts_.find(e.name);
+        if (f == global_consts_.end()) {
+          throw CompileError("global initialiser must be constant: '" + e.name + "'");
+        }
+        return f->second;
+      }
+      case Expr::Kind::Unary: {
+        const int32_t v = EvalGlobalConst(*e.lhs);
+        if (e.uop == '+') return v;
+        if (e.uop == '-') return static_cast<int32_t>(0u - static_cast<uint32_t>(v));
+        return v == 0 ? 1 : 0;
+      }
+      case Expr::Kind::Binary: {
+        const int32_t a = EvalGlobalConst(*e.lhs);
+        const int32_t b = EvalGlobalConst(*e.rhs);
+        switch (e.op) {
+          case BinOp::Add: return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+          case BinOp::Sub: return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+          case BinOp::Mul: return static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b));
+          case BinOp::Div: return b == 0 ? 0 : static_cast<int32_t>(static_cast<int64_t>(a) / b);
+          case BinOp::Rem: return b == 0 ? 0 : static_cast<int32_t>(static_cast<int64_t>(a) % b);
+          case BinOp::Lt: return a < b ? 1 : 0;
+          case BinOp::Gt: return a > b ? 1 : 0;
+          case BinOp::Le: return a <= b ? 1 : 0;
+          case BinOp::Ge: return a >= b ? 1 : 0;
+          case BinOp::Eq: return a == b ? 1 : 0;
+          case BinOp::Ne: return a != b ? 1 : 0;
+          case BinOp::LAnd: return (a != 0 && b != 0) ? 1 : 0;
+          case BinOp::LOr: return (a != 0 || b != 0) ? 1 : 0;
+        }
+        break;
+      }
+      case Expr::Kind::Call:
+        throw CompileError("global initialiser cannot contain a call");
+    }
+    throw CompileError("internal error: cannot evaluate global initialiser");
+  }
+
+  FuncDef ParseFuncDef() {
+    FuncDef f;
+    if (Accept(Tok::Void)) {
+      f.is_void = true;
+    } else {
+      Expect(Tok::Int, "'int'");
+    }
+    f.name = ExpectIdent("function name");
+    Expect(Tok::LParen, "'('");
+    if (Peek().kind == Tok::Void && Peek(1).kind == Tok::RParen) {
+      ++i_;
+    } else if (Peek().kind != Tok::RParen) {
+      for (;;) {
+        Expect(Tok::Int, "'int'");
+        f.params.push_back(ExpectIdent("parameter name"));
+        if (!Accept(Tok::Comma)) break;
+      }
+    }
+    Expect(Tok::RParen, "')'");
+    if (Accept(Tok::Semi)) {
+      f.is_proto = true;  // function prototype: signature only
+      return f;
+    }
+    f.body = ParseBlock();
+    return f;
   }
 
   std::unique_ptr<Block> ParseBlock() {
@@ -451,8 +576,10 @@ class Parser {
       ++i_;
       Stmt s;
       s.kind = Stmt::Kind::Return;
-      s.expr = ParseExp();
-      Expect(Tok::Semi, "';'");
+      if (!Accept(Tok::Semi)) {
+        s.expr = ParseExp();
+        Expect(Tok::Semi, "';'");
+      }
       return s;
     }
     if (Peek().kind == Tok::LBrace) {
@@ -463,7 +590,7 @@ class Parser {
     }
     if (Accept(Tok::Semi)) {
       Stmt s;
-      s.kind = Stmt::Kind::ExprStmt;  // empty statement
+      s.kind = Stmt::Kind::ExprStmt;
       return s;
     }
     if (Peek().kind == Tok::Ident && Peek(1).kind == Tok::Assign) {
@@ -577,7 +704,19 @@ class Parser {
       return Expr::Num(v);
     }
     if (Peek().kind == Tok::Ident) {
-      return Expr::Var(toks_[i_++].text);
+      const std::string name = toks_[i_++].text;
+      if (Accept(Tok::LParen)) {
+        auto e = Expr::Call(name);
+        if (Peek().kind != Tok::RParen) {
+          for (;;) {
+            e->args.push_back(ParseExp());
+            if (!Accept(Tok::Comma)) break;
+          }
+        }
+        Expect(Tok::RParen, "')'");
+        return e;
+      }
+      return Expr::Var(name);
     }
     Fail("expected an expression");
     return nullptr;
@@ -585,44 +724,106 @@ class Parser {
 
   std::vector<Token> toks_;
   std::size_t i_ = 0;
+  std::map<std::string, int32_t> global_consts_;
 };
 
-// ------------------------------------------------------- constant folding --
+// ------------------------------------------------------- constant helpers --
 
 int32_t TruncDiv(int32_t a, int32_t b) {
   if (b == 0) return 0;
-  const int64_t r = static_cast<int64_t>(a) / static_cast<int64_t>(b);
-  return static_cast<int32_t>(r);
+  return static_cast<int32_t>(static_cast<int64_t>(a) / static_cast<int64_t>(b));
 }
 
 int32_t TruncRem(int32_t a, int32_t b) {
   if (b == 0) return 0;
-  const int64_t r = static_cast<int64_t>(a) % static_cast<int64_t>(b);
-  return static_cast<int32_t>(r);
+  return static_cast<int32_t>(static_cast<int64_t>(a) % static_cast<int64_t>(b));
 }
 
 // ------------------------------------------------------------- koopa output --
 
 struct KoopaSym {
   bool is_const = false;
+  bool is_global = false;
   int32_t value = 0;
-  std::string alloc;  // e.g. "@a"
+  std::string alloc;
 };
 
 class KoopaGen {
  public:
   std::string Run(const Program &p) {
+    for (const FuncDef &f : p.funcs) {
+      funcs_[f.name] = FuncSig{f.is_void, static_cast<int>(f.params.size())};
+      defined_.insert(f.name);
+    }
+    for (const auto &b : BuiltinTable()) funcs_.insert({b.first, b.second});
+    for (const GlobalVar &g : p.globals) {
+      if (g.is_const) globals_const_[g.name] = g.init;
+      else globals_var_.insert(g.name);
+    }
+
+    std::ostringstream body;
+    for (const FuncDef &f : p.funcs) {
+      if (!f.is_proto) body << GenFunction(f);
+    }
+
+    std::ostringstream out;
+    for (const std::string &d : decls_) out << d << "\n";
+    for (const GlobalVar &g : p.globals) {
+      if (g.is_const) continue;
+      out << "global @" << g.name << " = alloc i32, "
+          << (g.has_init ? std::to_string(g.init) : std::string("zeroinit")) << "\n";
+    }
+    out << body.str();
+    return out.str();
+  }
+
+ private:
+  static const std::map<std::string, FuncSig> &BuiltinTable() {
+    static const std::map<std::string, FuncSig> table = {
+        {"putint", {true, 1}},   {"putch", {true, 1}},
+        {"getint", {false, 0}},  {"getch", {false, 0}},
+        {"starttime", {true, 0}}, {"stoptime", {true, 0}},
+    };
+    return table;
+  }
+  std::string GenFunction(const FuncDef &f) {
+    blocks_.clear();
+    scopes_.clear();
+    used_allocs_.clear();
+    entry_allocs_.clear();
+    param_stores_.clear();
+    loops_.clear();
+    next_val_ = 0;
+    next_block_ = 0;
+    cur_ = -1;
+    cur_func_ = f.name;
+
     blocks_.push_back(BB{"entry", {}, false});
     cur_ = 0;
     scopes_.emplace_back();
-    GenBlock(*p.body, /*new_scope=*/false);
-    if (Open()) blocks_[cur_].lines.push_back("ret 0");
+    for (std::size_t i = 0; i < f.params.size(); ++i) {
+      KoopaSym sym;
+      sym.alloc = NewAlloc(f.params[i]);
+      scopes_.back()[f.params[i]] = sym;
+      entry_allocs_.push_back(sym.alloc + " = alloc i32");
+      param_stores_.push_back("store @arg" + std::to_string(i) + ", " + sym.alloc);
+    }
+    GenBlock(*f.body, /*new_scope=*/false);
+    if (Open()) {
+      blocks_[cur_].lines.push_back(f.is_void ? "ret" : "ret 0");
+    }
 
     std::vector<std::string> entry = entry_allocs_;
+    entry.insert(entry.end(), param_stores_.begin(), param_stores_.end());
     entry.insert(entry.end(), blocks_[0].lines.begin(), blocks_[0].lines.end());
 
     std::ostringstream os;
-    os << "fun @main(): i32 {\n";
+    os << "fun @" << f.name << "(";
+    for (std::size_t i = 0; i < f.params.size(); ++i) {
+      if (i) os << ", ";
+      os << "@arg" << i << ": i32";
+    }
+    os << ")" << (f.is_void ? "" : ": i32") << " {\n";
     for (std::size_t i = 0; i < blocks_.size(); ++i) {
       os << "%" << blocks_[i].name << ":\n";
       const std::vector<std::string> &lines = (i == 0) ? entry : blocks_[i].lines;
@@ -632,7 +833,6 @@ class KoopaGen {
     return os.str();
   }
 
- private:
   struct BB {
     std::string name;
     std::vector<std::string> lines;
@@ -681,7 +881,6 @@ class KoopaGen {
           KoopaSym sym;
           sym.alloc = NewAlloc(s.name);
           scopes_.back()[s.name] = sym;
-          // alloca must live in the entry block
           entry_allocs_.push_back(sym.alloc + " = alloc i32");
           if (s.expr) {
             const std::string v = GenExpr(*s.expr);
@@ -700,8 +899,12 @@ class KoopaGen {
         return;
       }
       case Stmt::Kind::Return: {
-        const std::string v = GenExpr(*s.expr);
-        Term("ret " + v);
+        if (s.expr) {
+          const std::string v = GenExpr(*s.expr);
+          Term("ret " + v);
+        } else {
+          Term("ret");
+        }
         return;
       }
       case Stmt::Kind::ExprStmt:
@@ -760,6 +963,21 @@ class KoopaGen {
       const auto f = it->find(name);
       if (f != it->end()) return f->second;
     }
+    const auto gc = globals_const_.find(name);
+    if (gc != globals_const_.end()) {
+      static KoopaSym sym;
+      sym = KoopaSym{};
+      sym.is_const = true;
+      sym.value = gc->second;
+      return sym;
+    }
+    if (globals_var_.count(name)) {
+      static KoopaSym sym;
+      sym = KoopaSym{};
+      sym.is_global = true;
+      sym.alloc = "@" + name;
+      return sym;
+    }
     throw CompileError("undefined variable '" + name + "'");
   }
 
@@ -771,7 +989,7 @@ class KoopaGen {
     }
   }
 
-  std::string NewValue() { return "%" + std::to_string(next_++); }
+  std::string NewValue() { return "%" + std::to_string(next_val_++); }
 
   std::string Emit(const std::string &text) {
     const std::string name = NewValue();
@@ -785,9 +1003,7 @@ class KoopaGen {
         return e.value;
       case Expr::Kind::Var: {
         const KoopaSym &sym = Lookup(e.name);
-        if (!sym.is_const) {
-          throw CompileError("'" + e.name + "' is not a constant");
-        }
+        if (!sym.is_const) throw CompileError("'" + e.name + "' is not a constant");
         return sym.value;
       }
       case Expr::Kind::Unary: {
@@ -816,6 +1032,8 @@ class KoopaGen {
         }
         break;
       }
+      case Expr::Kind::Call:
+        break;
     }
     throw CompileError("internal error: cannot fold expression");
   }
@@ -828,6 +1046,19 @@ class KoopaGen {
         const KoopaSym &sym = Lookup(e.name);
         if (sym.is_const) return std::to_string(sym.value);
         return Emit("load " + sym.alloc);
+      }
+      case Expr::Kind::Call: {
+        const FuncSig &sig = LookupFunc(e.name);
+        std::string arglist;
+        for (std::size_t i = 0; i < e.args.size(); ++i) {
+          if (i) arglist += ", ";
+          arglist += GenExpr(*e.args[i]);
+        }
+        if (sig.is_void) {
+          EmitLine("call @" + e.name + "(" + arglist + ")");
+          return "0";
+        }
+        return Emit("call @" + e.name + "(" + arglist + ")");
       }
       case Expr::Kind::Unary: {
         if (e.uop == '+') return GenExpr(*e.lhs);
@@ -844,7 +1075,6 @@ class KoopaGen {
           case BinOp::Mul: return Emit("mul " + l + ", " + r);
           case BinOp::Div: return Emit("div " + l + ", " + r);
           case BinOp::Rem: {
-            // Avoid `rem`: the judge's IR->assembly stage fails on it.
             const std::string q = Emit("div " + l + ", " + r);
             const std::string pr = Emit("mul " + q + ", " + r);
             return Emit("sub " + l + ", " + pr);
@@ -872,53 +1102,134 @@ class KoopaGen {
     throw CompileError("internal error: unsupported expression");
   }
 
+  const FuncSig &LookupFunc(const std::string &name) {
+    const auto f = funcs_.find(name);
+    if (f == funcs_.end()) {
+      throw CompileError("call to undefined function '" + name + "'");
+    }
+    if (!defined_.count(name)) {
+      decls_.insert("decl @" + name + "(" + RepeatI32(f->second.nparams) + ")");
+    }
+    return f->second;
+  }
+
+  static std::string RepeatI32(int n) {
+    std::string s;
+    for (int i = 0; i < n; ++i) {
+      if (i) s += ", ";
+      s += "i32";
+    }
+    return s;
+  }
+
   std::vector<BB> blocks_;
   std::vector<std::pair<int, int>> loops_;
-  int cur_ = -1;
-  int next_block_ = 0;
   std::vector<std::string> entry_allocs_;
+  std::vector<std::string> param_stores_;
   std::vector<std::map<std::string, KoopaSym>> scopes_;
   std::set<std::string> used_allocs_;
-  int next_ = 0;
+  std::map<std::string, FuncSig> funcs_;
+  std::map<std::string, int32_t> globals_const_;
+  std::set<std::string> globals_var_;
+  std::set<std::string> decls_;
+  std::set<std::string> defined_;
+  std::string cur_func_;
+  int cur_ = -1;
+  int next_block_ = 0;
+  int next_val_ = 0;
 };
 
 // ------------------------------------------------------------ riscv output --
 
 struct RiscvSym {
   bool is_const = false;
+  bool is_global = false;
   int32_t value = 0;
-  int offset = 0;  // byte offset from s0
+  int offset = 0;
 };
 
 class RiscvGen {
  public:
   std::string Run(const Program &p) {
-    scopes_.emplace_back();
-    GenBlock(*p.body, /*new_scope=*/false);
-    os_ << "  j .Lret\n";
+    for (const FuncDef &f : p.funcs) {
+      funcs_[f.name] = FuncSig{f.is_void, static_cast<int>(f.params.size())};
+    }
+    for (const auto &b : BuiltinTable()) funcs_.insert({b.first, b.second});
+    for (const GlobalVar &g : p.globals) {
+      if (g.is_const) globals_const_[g.name] = g.init;
+      else globals_var_.insert(g.name);
+    }
 
-    const int frame = ((slots_ * 4) + 15) / 16 * 16;
     std::ostringstream out;
+    bool has_data = false;
+    for (const GlobalVar &g : p.globals) {
+      if (g.is_const) continue;
+      if (!has_data) {
+        out << "  .data\n";
+        has_data = true;
+      }
+      out << "  .globl " << g.name << "\n";
+      out << "  .align 2\n";
+      out << g.name << ":\n";
+      out << "  .word " << (g.has_init ? g.init : 0) << "\n";
+    }
     out << "  .text\n";
-    out << "  .globl main\n";
-    out << "main:\n";
-    out << "  addi sp, sp, -16\n";
-    out << "  sw ra, 12(sp)\n";
-    out << "  sw s0, 8(sp)\n";
-    if (frame > 0) out << "  addi sp, sp, -" << frame << "\n";
-    out << "  mv s0, sp\n";
-    out << os_.str();
-    out << ".Lret:\n";
-    out << "  mv sp, s0\n";
-    if (frame > 0) out << "  addi sp, sp, " << frame << "\n";
-    out << "  lw ra, 12(sp)\n";
-    out << "  lw s0, 8(sp)\n";
-    out << "  addi sp, sp, 16\n";
-    out << "  ret\n";
+    for (const FuncDef &f : p.funcs) {
+      if (!f.is_proto) out << GenFunction(f);
+    }
     return out.str();
   }
 
  private:
+  static const std::map<std::string, FuncSig> &BuiltinTable() {
+    static const std::map<std::string, FuncSig> table = {
+        {"putint", {true, 1}},    {"putch", {true, 1}},
+        {"getint", {false, 0}},   {"getch", {false, 0}},
+        {"starttime", {true, 0}}, {"stoptime", {true, 0}},
+    };
+    return table;
+  }
+  std::string GenFunction(const FuncDef &f) {
+    scopes_.clear();
+    loops_.clear();
+    slots_ = 0;
+    cur_func_ = f.name;
+
+    os_buf_.str("");
+    os_buf_.clear();
+
+    scopes_.emplace_back();
+    for (std::size_t i = 0; i < f.params.size(); ++i) {
+      RiscvSym sym;
+      sym.offset = slots_++ * 4;
+      scopes_.back()[f.params[i]] = sym;
+      os_buf_ << "  sw a" << i << ", " << sym.offset << "(s0)\n";
+    }
+    GenBlock(*f.body, /*new_scope=*/false);
+    os_buf_ << "  j .Lret_" << f.name << "\n";
+
+    const int frame = ((slots_ * 4) + 15) / 16 * 16;
+    std::ostringstream out;
+    out << "  .globl " << f.name << "\n";
+    out << f.name << ":\n";
+    out << "  addi sp, sp, -32\n";
+    out << "  sw ra, 28(sp)\n";
+    out << "  sw s0, 24(sp)\n";
+    out << "  sw s1, 20(sp)\n";
+    if (frame > 0) out << "  addi sp, sp, -" << frame << "\n";
+    out << "  mv s0, sp\n";
+    out << os_buf_.str();
+    out << ".Lret_" << f.name << ":\n";
+    out << "  mv sp, s0\n";
+    if (frame > 0) out << "  addi sp, sp, " << frame << "\n";
+    out << "  lw s1, 20(sp)\n";
+    out << "  lw s0, 24(sp)\n";
+    out << "  lw ra, 28(sp)\n";
+    out << "  addi sp, sp, 32\n";
+    out << "  ret\n";
+    return out.str();
+  }
+
   void GenBlock(const Block &b, bool new_scope) {
     if (new_scope) scopes_.emplace_back();
     for (const Stmt &s : b.items) GenStmt(s);
@@ -939,7 +1250,7 @@ class RiscvGen {
           scopes_.back()[s.name] = sym;
           if (s.expr) {
             GenExpr(*s.expr);
-            os_ << "  sw a0, " << sym.offset << "(s0)\n";
+            os_buf_ << "  sw a0, " << sym.offset << "(s0)\n";
           }
         }
         return;
@@ -949,12 +1260,17 @@ class RiscvGen {
           throw CompileError("cannot assign to constant '" + s.name + "'");
         }
         GenExpr(*s.expr);
-        os_ << "  sw a0, " << sym.offset << "(s0)\n";
+        if (sym.is_global) {
+          os_buf_ << "  la t1, " << s.name << "\n";
+          os_buf_ << "  sw a0, 0(t1)\n";
+        } else {
+          os_buf_ << "  sw a0, " << sym.offset << "(s0)\n";
+        }
         return;
       }
       case Stmt::Kind::Return:
-        GenExpr(*s.expr);
-        os_ << "  j .Lret\n";
+        if (s.expr) GenExpr(*s.expr);
+        os_buf_ << "  j .Lret_" << cur_func_ << "\n";
         return;
       case Stmt::Kind::ExprStmt:
         if (s.expr) GenExpr(*s.expr);
@@ -964,11 +1280,11 @@ class RiscvGen {
         return;
       case Stmt::Kind::Break:
         if (loops_.empty()) throw CompileError("'break' outside a loop");
-        os_ << "  j " << loops_.back().second << "\n";
+        os_buf_ << "  j " << loops_.back().second << "\n";
         return;
       case Stmt::Kind::Continue:
         if (loops_.empty()) throw CompileError("'continue' outside a loop");
-        os_ << "  j " << loops_.back().first << "\n";
+        os_buf_ << "  j " << loops_.back().first << "\n";
         return;
       case Stmt::Kind::If: {
         const int id = label_++;
@@ -976,16 +1292,16 @@ class RiscvGen {
         const std::string lend = ".Lend" + std::to_string(id);
         GenExpr(*s.expr);
         if (s.else_stmt) {
-          os_ << "  beqz a0, " << lelse << "\n";
+          os_buf_ << "  beqz a0, " << lelse << "\n";
           GenStmt(*s.then_stmt);
-          os_ << "  j " << lend << "\n";
-          os_ << lelse << ":\n";
+          os_buf_ << "  j " << lend << "\n";
+          os_buf_ << lelse << ":\n";
           GenStmt(*s.else_stmt);
-          os_ << lend << ":\n";
+          os_buf_ << lend << ":\n";
         } else {
-          os_ << "  beqz a0, " << lend << "\n";
+          os_buf_ << "  beqz a0, " << lend << "\n";
           GenStmt(*s.then_stmt);
-          os_ << lend << ":\n";
+          os_buf_ << lend << ":\n";
         }
         return;
       }
@@ -993,14 +1309,14 @@ class RiscvGen {
         const int id = label_++;
         const std::string lcond = ".Lcond" + std::to_string(id);
         const std::string lend = ".Lend" + std::to_string(id);
-        os_ << lcond << ":\n";
+        os_buf_ << lcond << ":\n";
         GenExpr(*s.expr);
-        os_ << "  beqz a0, " << lend << "\n";
+        os_buf_ << "  beqz a0, " << lend << "\n";
         loops_.push_back({lcond, lend});
         GenStmt(*s.body_stmt);
         loops_.pop_back();
-        os_ << "  j " << lcond << "\n";
-        os_ << lend << ":\n";
+        os_buf_ << "  j " << lcond << "\n";
+        os_buf_ << lend << ":\n";
         return;
       }
     }
@@ -1010,6 +1326,20 @@ class RiscvGen {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
       const auto f = it->find(name);
       if (f != it->end()) return f->second;
+    }
+    const auto gc = globals_const_.find(name);
+    if (gc != globals_const_.end()) {
+      static RiscvSym sym;
+      sym = RiscvSym{};
+      sym.is_const = true;
+      sym.value = gc->second;
+      return sym;
+    }
+    if (globals_var_.count(name)) {
+      static RiscvSym sym;
+      sym = RiscvSym{};
+      sym.is_global = true;
+      return sym;
     }
     throw CompileError("undefined variable '" + name + "'");
   }
@@ -1049,37 +1379,56 @@ class RiscvGen {
         }
         break;
       }
+      case Expr::Kind::Call:
+        break;
     }
     throw CompileError("internal error: cannot fold expression");
   }
 
   void Push() {
-    os_ << "  addi sp, sp, -4\n";
-    os_ << "  sw a0, 0(sp)\n";
+    os_buf_ << "  addi sp, sp, -4\n";
+    os_buf_ << "  sw a0, 0(sp)\n";
   }
-  void PopTo(const char *reg) {
-    os_ << "  lw " << reg << ", 0(sp)\n";
-    os_ << "  addi sp, sp, 4\n";
+  void PopTo(const std::string &reg) {
+    os_buf_ << "  lw " << reg << ", 0(sp)\n";
+    os_buf_ << "  addi sp, sp, 4\n";
   }
 
   void GenExpr(const Expr &e) {
     switch (e.kind) {
       case Expr::Kind::Num:
-        os_ << "  li a0, " << e.value << "\n";
+        os_buf_ << "  li a0, " << e.value << "\n";
         return;
       case Expr::Kind::Var: {
         const RiscvSym &sym = Lookup(e.name);
         if (sym.is_const) {
-          os_ << "  li a0, " << sym.value << "\n";
+          os_buf_ << "  li a0, " << sym.value << "\n";
+        } else if (sym.is_global) {
+          os_buf_ << "  la t1, " << e.name << "\n";
+          os_buf_ << "  lw a0, 0(t1)\n";
         } else {
-          os_ << "  lw a0, " << sym.offset << "(s0)\n";
+          os_buf_ << "  lw a0, " << sym.offset << "(s0)\n";
         }
+        return;
+      }
+      case Expr::Kind::Call: {
+        for (const auto &a : e.args) {
+          GenExpr(*a);
+          Push();
+        }
+        for (int i = static_cast<int>(e.args.size()) - 1; i >= 0; --i) {
+          PopTo("a" + std::to_string(i));
+        }
+        os_buf_ << "  andi s1, sp, 15\n";
+        os_buf_ << "  sub sp, sp, s1\n";
+        os_buf_ << "  call " << e.name << "\n";
+        os_buf_ << "  add sp, sp, s1\n";
         return;
       }
       case Expr::Kind::Unary:
         GenExpr(*e.lhs);
-        if (e.uop == '-') os_ << "  neg a0, a0\n";
-        else if (e.uop == '!') os_ << "  seqz a0, a0\n";
+        if (e.uop == '-') os_buf_ << "  neg a0, a0\n";
+        else if (e.uop == '!') os_buf_ << "  seqz a0, a0\n";
         return;
       case Expr::Kind::Binary:
         break;
@@ -1091,49 +1440,53 @@ class RiscvGen {
     PopTo("t0");
 
     switch (e.op) {
-      case BinOp::Add: os_ << "  add a0, t0, a0\n"; return;
-      case BinOp::Sub: os_ << "  sub a0, t0, a0\n"; return;
-      case BinOp::Mul: os_ << "  mul a0, t0, a0\n"; return;
-      case BinOp::Div: os_ << "  div a0, t0, a0\n"; return;
+      case BinOp::Add: os_buf_ << "  add a0, t0, a0\n"; return;
+      case BinOp::Sub: os_buf_ << "  sub a0, t0, a0\n"; return;
+      case BinOp::Mul: os_buf_ << "  mul a0, t0, a0\n"; return;
+      case BinOp::Div: os_buf_ << "  div a0, t0, a0\n"; return;
       case BinOp::Rem:
-        os_ << "  div t1, t0, a0\n";
-        os_ << "  mul t1, t1, a0\n";
-        os_ << "  sub a0, t0, t1\n";
+        os_buf_ << "  div t1, t0, a0\n";
+        os_buf_ << "  mul t1, t1, a0\n";
+        os_buf_ << "  sub a0, t0, t1\n";
         return;
-      case BinOp::Lt:  os_ << "  slt a0, t0, a0\n"; return;
-      case BinOp::Gt:  os_ << "  slt a0, a0, t0\n"; return;
+      case BinOp::Lt:  os_buf_ << "  slt a0, t0, a0\n"; return;
+      case BinOp::Gt:  os_buf_ << "  slt a0, a0, t0\n"; return;
       case BinOp::Le:
-        os_ << "  slt a0, a0, t0\n";
-        os_ << "  xori a0, a0, 1\n";
+        os_buf_ << "  slt a0, a0, t0\n";
+        os_buf_ << "  xori a0, a0, 1\n";
         return;
       case BinOp::Ge:
-        os_ << "  slt a0, t0, a0\n";
-        os_ << "  xori a0, a0, 1\n";
+        os_buf_ << "  slt a0, t0, a0\n";
+        os_buf_ << "  xori a0, a0, 1\n";
         return;
       case BinOp::Eq:
-        os_ << "  xor a0, t0, a0\n";
-        os_ << "  seqz a0, a0\n";
+        os_buf_ << "  xor a0, t0, a0\n";
+        os_buf_ << "  seqz a0, a0\n";
         return;
       case BinOp::Ne:
-        os_ << "  xor a0, t0, a0\n";
-        os_ << "  snez a0, a0\n";
+        os_buf_ << "  xor a0, t0, a0\n";
+        os_buf_ << "  snez a0, a0\n";
         return;
       case BinOp::LAnd:
-        os_ << "  snez t0, t0\n";
-        os_ << "  snez a0, a0\n";
-        os_ << "  and a0, t0, a0\n";
+        os_buf_ << "  snez t0, t0\n";
+        os_buf_ << "  snez a0, a0\n";
+        os_buf_ << "  and a0, t0, a0\n";
         return;
       case BinOp::LOr:
-        os_ << "  snez t0, t0\n";
-        os_ << "  snez a0, a0\n";
-        os_ << "  or a0, t0, a0\n";
+        os_buf_ << "  snez t0, t0\n";
+        os_buf_ << "  snez a0, a0\n";
+        os_buf_ << "  or a0, t0, a0\n";
         return;
     }
   }
 
   std::vector<std::map<std::string, RiscvSym>> scopes_;
   std::vector<std::pair<std::string, std::string>> loops_;
-  std::ostringstream os_;
+  std::map<std::string, FuncSig> funcs_;
+  std::map<std::string, int32_t> globals_const_;
+  std::set<std::string> globals_var_;
+  std::ostringstream os_buf_;
+  std::string cur_func_;
   int slots_ = 0;
   int label_ = 0;
 };
