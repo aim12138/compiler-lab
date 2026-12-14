@@ -2313,6 +2313,7 @@ int main(int argc, char **argv) {
     }
   } catch (const CompileError &e) {
     std::cerr << "error: " << e.what() << "\n";
+    std::cout << "COMPILE_ERROR " << e.what() << std::endl;
     return 1;
   }
   return 0;
