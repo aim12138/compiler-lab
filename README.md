@@ -19,7 +19,7 @@ make clean
 ./compiler -riscv input.c -o output.S       # SysY -> RISC-V 汇编
 ```
 
-## 支持的语法（Lv1–Lv8 范围）
+## 支持的语法（Lv1–Lv9 范围）
 
 ```c
 int main() {
@@ -36,6 +36,9 @@ int main() {
 - 语句：`return <表达式>;`、赋值 `x = <表达式>;`、表达式语句、空语句 `;`、语句块 `{ ... }`
 - 控制流（Lv6/Lv7）：`if (c) s [else s]`、`while (c) s`、`break;`、`continue;`
 - 声明（Lv4）：`const int` 常量（编译期折叠）、`int` 变量，支持逗号分隔的多个定义符
+- 数组（Lv9）：`int a[3]`、`int m[2][3]` 及更高维；局部/全局、`const` 数组；
+  初始化列表支持完整嵌套、扁平 `{1,2,3,4}`、部分初始化（补零）、空 `{}`、多余元素截断；
+  数组作为函数参数退化为指针（`int a[]`、`int a[][3]`），支持 `getarray`/`putarray` 库函数
 - 字面量：十进制、八进制（前导 `0`）、十六进制（`0x` / `0X`）
 - 表达式（Lv3）：
   - 括号 `()`
