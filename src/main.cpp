@@ -338,6 +338,7 @@ struct Block {
 struct FuncSig {
   bool is_void = false;
   int nparams = 0;
+  std::vector<bool> ptr;  // per-parameter: true when the parameter is a pointer
 };
 
 struct Param {
@@ -1051,7 +1052,11 @@ class KoopaGen {
  public:
   std::string Run(const Program &p) {
     for (const FuncDef &f : p.funcs) {
-      funcs_[f.name] = FuncSig{f.is_void, static_cast<int>(f.params.size())};
+      FuncSig sig;
+      sig.is_void = f.is_void;
+      sig.nparams = static_cast<int>(f.params.size());
+      for (const Param &prm : f.params) sig.ptr.push_back(!prm.dims.empty());
+      funcs_[f.name] = sig;
       defined_.insert(f.name);
     }
     for (const auto &b : BuiltinTable()) funcs_.insert({b.first, b.second});
@@ -1093,9 +1098,14 @@ class KoopaGen {
  private:
   static const std::map<std::string, FuncSig> &BuiltinTable() {
     static const std::map<std::string, FuncSig> table = {
-        {"putint", {true, 1}},    {"putch", {true, 1}},
-        {"getint", {false, 0}},   {"getch", {false, 0}},
-        {"starttime", {true, 0}}, {"stoptime", {true, 0}},
+        {"putint", {true, 1, {false}}},
+        {"putch", {true, 1, {false}}},
+        {"getint", {false, 0, {}}},
+        {"getch", {false, 0, {}}},
+        {"getarray", {false, 1, {true}}},
+        {"putarray", {true, 2, {false, true}}},
+        {"starttime", {true, 0, {}}},
+        {"stoptime", {true, 0, {}}},
     };
     return table;
   }
@@ -1642,7 +1652,9 @@ class KoopaGen {
       std::string d = "decl @" + name + "(";
       for (int i = 0; i < f->second.nparams; ++i) {
         if (i) d += ", ";
-        d += "i32";
+        const bool is_ptr = i < static_cast<int>(f->second.ptr.size()) &&
+                            f->second.ptr[static_cast<std::size_t>(i)];
+        d += is_ptr ? "*i32" : "i32";
       }
       d += ")";
       if (!f->second.is_void) d += ": i32";
@@ -1688,7 +1700,11 @@ class RiscvGen {
  public:
   std::string Run(const Program &p) {
     for (const FuncDef &f : p.funcs) {
-      funcs_[f.name] = FuncSig{f.is_void, static_cast<int>(f.params.size())};
+      FuncSig sig;
+      sig.is_void = f.is_void;
+      sig.nparams = static_cast<int>(f.params.size());
+      for (const Param &prm : f.params) sig.ptr.push_back(!prm.dims.empty());
+      funcs_[f.name] = sig;
     }
     for (const auto &b : BuiltinTable()) funcs_.insert({b.first, b.second});
     for (const GlobalVar &g : p.globals) {
@@ -1736,9 +1752,14 @@ class RiscvGen {
  private:
   static const std::map<std::string, FuncSig> &BuiltinTable() {
     static const std::map<std::string, FuncSig> table = {
-        {"putint", {true, 1}},    {"putch", {true, 1}},
-        {"getint", {false, 0}},   {"getch", {false, 0}},
-        {"starttime", {true, 0}}, {"stoptime", {true, 0}},
+        {"putint", {true, 1, {false}}},
+        {"putch", {true, 1, {false}}},
+        {"getint", {false, 0, {}}},
+        {"getch", {false, 0, {}}},
+        {"getarray", {false, 1, {true}}},
+        {"putarray", {true, 2, {false, true}}},
+        {"starttime", {true, 0, {}}},
+        {"stoptime", {true, 0, {}}},
     };
     return table;
   }
