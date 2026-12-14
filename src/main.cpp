@@ -416,18 +416,12 @@ void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
   for (const auto &item : iv.items) {
     if (pos >= level_end) break;  // excess initialisers are ignored
     if (item->is_list) {
-      if ((pos - start) % stride == 0) {
-        // starts a new sub-aggregate
-        const std::size_t sub_start = pos;
-        WalkInit(*item, dims, level + 1, pos, total, emit);
-        // a braced sub-aggregate always occupies its full extent (even "{}")
-        pos = sub_start + stride;
-      } else {
-        // braces around a scalar element
-        const Expr *e = FirstScalarOf<F>(*item);
-        if (e && pos < total) emit(pos, *e);
-        ++pos;
-      }
+      // a braced list always starts a new sub-aggregate
+      const std::size_t sub_start =
+          start + ((pos - start + stride - 1) / stride) * stride;
+      pos = sub_start;
+      WalkInit(*item, dims, level + 1, pos, total, emit);
+      pos = sub_start + stride;
     } else {
       if (pos < total) emit(pos, *item->expr);
       ++pos;
