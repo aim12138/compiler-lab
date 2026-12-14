@@ -506,35 +506,31 @@ class Parser {
   }
 
   // Infers the dimensions of an unsized array from its initialiser.
-  std::vector<int> InferDims(const InitVal &iv) {
-    if (!iv.is_list) return {};
-    std::vector<int> d;
-    d.push_back(static_cast<int>(iv.items.size()));
-    if (!iv.items.empty() && iv.items[0]->is_list) {
-      std::vector<int> sub = InferDims(*iv.items[0]);
-      d.insert(d.end(), sub.begin(), sub.end());
-    }
-    return d;
+  int CountScalars(const InitVal &iv) {
+    if (!iv.is_list) return 1;
+    int n = 0;
+    for (const auto &item : iv.items) n += CountScalars(*item);
+    return n;
   }
 
   void ApplyInferredDims(std::vector<std::unique_ptr<Expr>> &dims,
                          const InitVal &iv) {
-    bool has_unsized = false;
-    for (const auto &d : dims) {
-      if (!d) has_unsized = true;
-    }
-    if (!has_unsized) return;
-    const std::vector<int> inferred = InferDims(iv);
-    std::size_t k = 0;
-    for (auto &d : dims) {
-      if (!d) {
-        if (k >= inferred.size()) {
-          throw CompileError("cannot infer array size from initialiser");
-        }
-        d = Expr::Num(inferred[k]);
+    std::size_t first_unsized = dims.size();
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+      if (!dims[i]) {
+        first_unsized = i;
+        break;
       }
-      ++k;
     }
+    if (first_unsized == dims.size()) return;
+    int known = 1;
+    for (std::size_t i = first_unsized + 1; i < dims.size(); ++i) {
+      if (!dims[i]) throw CompileError("cannot infer array size from initialiser");
+      known *= EvalGlobalConst(*dims[i]);
+    }
+    const int total = CountScalars(iv);
+    const int inferred = known > 0 ? (total + known - 1) / known : total;
+    dims[first_unsized] = Expr::Num(inferred);
   }
 
   std::unique_ptr<InitVal> ParseInitVal() {
