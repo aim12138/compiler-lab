@@ -475,6 +475,38 @@ class Parser {
     return dims;
   }
 
+  // Infers the dimensions of an unsized array from its initialiser.
+  std::vector<int> InferDims(const InitVal &iv) {
+    if (!iv.is_list) return {};
+    std::vector<int> d;
+    d.push_back(static_cast<int>(iv.items.size()));
+    if (!iv.items.empty() && iv.items[0]->is_list) {
+      std::vector<int> sub = InferDims(*iv.items[0]);
+      d.insert(d.end(), sub.begin(), sub.end());
+    }
+    return d;
+  }
+
+  void ApplyInferredDims(std::vector<std::unique_ptr<Expr>> &dims,
+                         const InitVal &iv) {
+    bool has_unsized = false;
+    for (const auto &d : dims) {
+      if (!d) has_unsized = true;
+    }
+    if (!has_unsized) return;
+    const std::vector<int> inferred = InferDims(iv);
+    std::size_t k = 0;
+    for (auto &d : dims) {
+      if (!d) {
+        if (k >= inferred.size()) {
+          throw CompileError("cannot infer array size from initialiser");
+        }
+        d = Expr::Num(inferred[k]);
+      }
+      ++k;
+    }
+  }
+
   std::unique_ptr<InitVal> ParseInitVal() {
     auto v = std::make_unique<InitVal>();
     if (Accept(Tok::LBrace)) {
@@ -501,13 +533,13 @@ class Parser {
       g.is_const = is_const;
       g.name = ExpectIdent("identifier");
       g.dims = ParseDims();
-      for (const auto &d : g.dims) {
-        if (!d) throw CompileError("global array '" + g.name + "' needs a size");
-        g.resolved_dims.push_back(EvalGlobalConst(*d));
-      }
       if (Accept(Tok::Assign)) {
         g.has_init = true;
         auto iv = ParseInitVal();
+        if (!g.dims.empty()) ApplyInferredDims(g.dims, *iv);
+        for (const auto &d : g.dims) {
+          g.resolved_dims.push_back(EvalGlobalConst(*d));
+        }
         if (g.dims.empty()) {
           if (iv->is_list) {
             throw CompileError("scalar '" + g.name + "' cannot use a brace list");
@@ -520,8 +552,12 @@ class Parser {
           std::size_t pos = 0;
           FillConstInit(*iv, g.resolved_dims, 0, pos, g.init_flat);
         }
-      } else if (is_const) {
-        throw CompileError("const '" + g.name + "' must be initialised");
+      } else {
+        for (const auto &d : g.dims) {
+          if (!d) throw CompileError("global array '" + g.name + "' needs a size");
+          g.resolved_dims.push_back(EvalGlobalConst(*d));
+        }
+        if (is_const) throw CompileError("const '" + g.name + "' must be initialised");
       }
       if (g.is_const) {
         if (g.dims.empty()) {
@@ -684,8 +720,10 @@ class Parser {
       if (is_const) {
         Expect(Tok::Assign, "'='");
         s.init = ParseInitVal();
+        ApplyInferredDims(s.dims, *s.init);
       } else if (Accept(Tok::Assign)) {
         s.init = ParseInitVal();
+        ApplyInferredDims(s.dims, *s.init);
       }
       b.items.push_back(std::move(s));
       if (!Accept(Tok::Comma)) break;
@@ -1279,22 +1317,16 @@ class KoopaGen {
     }
 
     const int total = FlatSize(dims);
-    if (st.is_const) {
-      KoopaSym sym;
-      sym.is_const = true;
-      sym.is_array = true;
-      sym.dims = dims;
-      sym.const_elems.assign(total, 0);
-      std::size_t pos = 0;
-      FillConst(*st.init, dims, 0, pos, sym.const_elems);
-      scopes_.back()[st.name] = sym;
-      return;
-    }
-
     KoopaSym sym;
     sym.is_array = true;
     sym.dims = dims;
     sym.alloc = NewAlloc(st.name);
+    if (st.is_const) {
+      sym.is_const = true;
+      sym.const_elems.assign(total, 0);
+      std::size_t cpos = 0;
+      FillConst(*st.init, dims, 0, cpos, sym.const_elems);
+    }
     scopes_.back()[st.name] = sym;
     entry_allocs_.push_back(sym.alloc + " = alloc " + KoopaTypeOf(dims));
 
@@ -1535,6 +1567,10 @@ class KoopaGen {
       }
       case Expr::Kind::Index: {
         PtrVal p = GenAddr(e);
+        if (!p.dims.empty()) {
+          // the element is itself an array: decay it to a pointer
+          return Decay(p.val, p.dims, p.is_ptr);
+        }
         return Emit("load " + p.val);
       }
       case Expr::Kind::Call: {
@@ -1884,23 +1920,17 @@ class RiscvGen {
     }
 
     const int total = FlatSize(dims);
-    if (st.is_const) {
-      RiscvSym sym;
-      sym.is_const = true;
-      sym.is_array = true;
-      sym.dims = dims;
-      sym.const_elems.assign(total, 0);
-      std::size_t pos = 0;
-      FillConst(*st.init, dims, 0, pos, sym.const_elems);
-      scopes_.back()[st.name] = sym;
-      return;
-    }
-
     RiscvSym sym;
     sym.is_array = true;
     sym.dims = dims;
     sym.offset = frame_bytes_;
     frame_bytes_ += total * 4;
+    if (st.is_const) {
+      sym.is_const = true;
+      sym.const_elems.assign(total, 0);
+      std::size_t cpos = 0;
+      FillConst(*st.init, dims, 0, cpos, sym.const_elems);
+    }
     scopes_.back()[st.name] = sym;
 
     if (st.init) {
@@ -2129,10 +2159,16 @@ class RiscvGen {
         }
         return;
       }
-      case Expr::Kind::Index:
+      case Expr::Kind::Index: {
+        const AddrInfo base = InfoOf(*e.lhs);
+        // the element is an array (and therefore decays) when the pointee type
+        // still has dimensions left
+        const bool elem_is_array =
+            base.is_ptr ? !base.dims.empty() : !StripFirstDim(base.dims).empty();
         GenAddr(e);
-        os_buf_ << "  lw a0, 0(a0)\n";
+        if (!elem_is_array) os_buf_ << "  lw a0, 0(a0)\n";
         return;
+      }
       case Expr::Kind::Call: {
         const int n = static_cast<int>(e.args.size());
         const int nreg = n < 8 ? n : 8;
@@ -2313,7 +2349,6 @@ int main(int argc, char **argv) {
     }
   } catch (const CompileError &e) {
     std::cerr << "error: " << e.what() << "\n";
-    std::cout << "COMPILE_ERROR " << e.what() << std::endl;
     return 1;
   }
   return 0;
