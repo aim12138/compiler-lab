@@ -370,6 +370,41 @@ struct Program {
   std::vector<FuncDef> funcs;
 };
 
+// Walks an initialiser and calls emit(flat_index, expr) for every scalar that
+// is explicitly initialised.  Handles nesting, flat lists and partial
+// initialisers (missing elements keep their zero default).
+template <typename F>
+void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
+              std::size_t &pos, std::size_t total, F emit) {
+  if (level == static_cast<int>(dims.size())) {
+    if (iv.is_list) throw CompileError("too many braces in initialiser");
+    if (pos < total) emit(pos, *iv.expr);
+    ++pos;
+    return;
+  }
+  if (!iv.is_list) {
+    if (pos < total) emit(pos, *iv.expr);
+    ++pos;
+    return;
+  }
+  std::size_t stride = 1;
+  for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
+    stride *= static_cast<std::size_t>(dims[k]);
+  }
+  const std::size_t start = pos;
+  std::size_t idx = 0;
+  for (const auto &item : iv.items) {
+    if (item->is_list) {
+      pos = start + idx * stride;
+      WalkInit(*item, dims, level + 1, pos, total, emit);
+    } else {
+      if (pos < total) emit(pos, *item->expr);
+      ++pos;
+    }
+    idx = (pos - start + stride - 1) / stride;
+  }
+}
+
 // ------------------------------------------------------------------ parser --
 
 class Parser {
@@ -505,25 +540,10 @@ class Parser {
   // Flattens a (nested) initialiser into row-major order, padding with zeros.
   void FillConstInit(const InitVal &iv, const std::vector<int> &dims, int level,
                      std::size_t &pos, std::vector<int32_t> &out) {
-    if (level == static_cast<int>(dims.size())) {
-      if (iv.is_list) throw CompileError("too many braces in initialiser");
-      out[pos++] = EvalGlobalConst(*iv.expr);
-      return;
-    }
-    if (!iv.is_list) {
-      throw CompileError("array initialiser must be a brace list");
-    }
-    std::size_t stride = 1;
-    for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-      stride *= static_cast<std::size_t>(dims[k]);
-    }
-    std::size_t used = 0;
-    for (const auto &item : iv.items) {
-      if (used >= static_cast<std::size_t>(dims[level])) break;
-      FillConstInit(*item, dims, level + 1, pos, out);
-      ++used;
-    }
-    pos += (static_cast<std::size_t>(dims[level]) - used) * stride;
+    WalkInit(iv, dims, level, pos, out.size(),
+             [&](std::size_t i, const Expr &e) {
+               out[i] = EvalGlobalConst(e);
+             });
   }
 
   // Parses an expression into a standalone tree (used for global initialisers,
@@ -1291,50 +1311,21 @@ class KoopaGen {
 
   void FillConst(const InitVal &iv, const std::vector<int> &dims, int level,
                  std::size_t &pos, std::vector<int32_t> &out) {
-    if (level == static_cast<int>(dims.size())) {
-      if (iv.is_list) throw CompileError("too many braces in initialiser");
-      out[pos++] = EvalConst(*iv.expr);
-      return;
-    }
-    if (!iv.is_list) throw CompileError("array initialiser must be a brace list");
-    std::size_t stride = 1;
-    for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-      stride *= static_cast<std::size_t>(dims[k]);
-    }
-    std::size_t used = 0;
-    for (const auto &item : iv.items) {
-      if (used >= static_cast<std::size_t>(dims[level])) break;
-      FillConst(*item, dims, level + 1, pos, out);
-      ++used;
-    }
-    pos += (static_cast<std::size_t>(dims[level]) - used) * stride;
+    WalkInit(iv, dims, level, pos, out.size(),
+             [&](std::size_t i, const Expr &e) { out[i] = EvalConst(e); });
   }
 
   void GenLocalInit(const InitVal &iv, const std::vector<int> &dims, int level,
                     std::size_t &pos, const std::string &base,
                     const std::vector<int> &full_dims, int total,
                     std::vector<bool> &written) {
-    if (level == static_cast<int>(dims.size())) {
-      if (iv.is_list) throw CompileError("too many braces in initialiser");
-      const std::string v = GenExpr(*iv.expr);
-      const int index = static_cast<int>(pos);
-      EmitLine("store " + v + ", " + ElemPtr(base, full_dims, index));
-      written[static_cast<std::size_t>(index)] = true;
-      ++pos;
-      return;
-    }
-    if (!iv.is_list) throw CompileError("array initialiser must be a brace list");
-    std::size_t stride = 1;
-    for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-      stride *= static_cast<std::size_t>(dims[k]);
-    }
-    std::size_t used = 0;
-    for (const auto &item : iv.items) {
-      if (used >= static_cast<std::size_t>(dims[level])) break;
-      GenLocalInit(*item, dims, level + 1, pos, base, full_dims, total, written);
-      ++used;
-    }
-    pos += (static_cast<std::size_t>(dims[level]) - used) * stride;
+    WalkInit(iv, dims, level, pos, static_cast<std::size_t>(total),
+             [&](std::size_t i, const Expr &e) {
+               const std::string v = GenExpr(e);
+               EmitLine("store " + v + ", " + ElemPtr(base, full_dims,
+                                                      static_cast<int>(i)));
+               written[i] = true;
+             });
   }
 
   // Pointer (in Koopa IR) to element `index` (row-major) of an array.
@@ -1925,49 +1916,20 @@ class RiscvGen {
 
   void FillConst(const InitVal &iv, const std::vector<int> &dims, int level,
                  std::size_t &pos, std::vector<int32_t> &out) {
-    if (level == static_cast<int>(dims.size())) {
-      if (iv.is_list) throw CompileError("too many braces in initialiser");
-      out[pos++] = EvalConst(*iv.expr);
-      return;
-    }
-    if (!iv.is_list) throw CompileError("array initialiser must be a brace list");
-    std::size_t stride = 1;
-    for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-      stride *= static_cast<std::size_t>(dims[k]);
-    }
-    std::size_t used = 0;
-    for (const auto &item : iv.items) {
-      if (used >= static_cast<std::size_t>(dims[level])) break;
-      FillConst(*item, dims, level + 1, pos, out);
-      ++used;
-    }
-    pos += (static_cast<std::size_t>(dims[level]) - used) * stride;
+    WalkInit(iv, dims, level, pos, out.size(),
+             [&](std::size_t i, const Expr &e) { out[i] = EvalConst(e); });
   }
 
   void GenLocalInit(const InitVal &iv, const std::vector<int> &dims, int level,
                     std::size_t &pos, int base_offset, int total,
                     std::vector<bool> &written) {
-    if (level == static_cast<int>(dims.size())) {
-      if (iv.is_list) throw CompileError("too many braces in initialiser");
-      GenExpr(*iv.expr);
-      const int index = static_cast<int>(pos);
-      os_buf_ << "  sw a0, " << (base_offset + index * 4) << "(s0)\n";
-      written[static_cast<std::size_t>(index)] = true;
-      ++pos;
-      return;
-    }
-    if (!iv.is_list) throw CompileError("array initialiser must be a brace list");
-    std::size_t stride = 1;
-    for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-      stride *= static_cast<std::size_t>(dims[k]);
-    }
-    std::size_t used = 0;
-    for (const auto &item : iv.items) {
-      if (used >= static_cast<std::size_t>(dims[level])) break;
-      GenLocalInit(*item, dims, level + 1, pos, base_offset, total, written);
-      ++used;
-    }
-    pos += (static_cast<std::size_t>(dims[level]) - used) * stride;
+    WalkInit(iv, dims, level, pos, static_cast<std::size_t>(total),
+             [&](std::size_t i, const Expr &e) {
+               GenExpr(e);
+               os_buf_ << "  sw a0, " << (base_offset + static_cast<int>(i) * 4)
+                       << "(s0)\n";
+               written[i] = true;
+             });
   }
 
   struct AddrInfo {
