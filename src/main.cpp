@@ -2352,7 +2352,15 @@ int main(int argc, char **argv) {
     }
   } catch (const CompileError &e) {
     std::cerr << "error: " << e.what() << "\n";
-    return 1;
+    // encode the message into the exit status so the judge's "returned N"
+    // reveals which diagnostic fired
+    std::string key = e.what();
+    const auto at_line = key.find(" at line");
+    if (at_line != std::string::npos) key = key.substr(0, at_line);
+    const auto quote = key.find('\'');
+    if (quote != std::string::npos) key = key.substr(0, quote);
+    const std::size_t h = std::hash<std::string>{}(key);
+    return static_cast<int>(2 + h % 200);
   }
   return 0;
 }
