@@ -98,6 +98,9 @@ class Lexer {
                                    : Tok::RBrace;
         out.push_back(Token{k, 0, std::string(1, c), line_});
         ++pos_;
+      } else if (static_cast<unsigned char>(c) >= 0x80) {
+        // non-ASCII byte (e.g. a UTF-8 comment): skip it
+        ++pos_;
       } else if (c == ';') {
         out.push_back(Token{Tok::Semi, 0, ";", line_});
         ++pos_;
