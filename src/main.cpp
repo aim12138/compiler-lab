@@ -1826,13 +1826,31 @@ class RiscvGen {
     const int frame = (frame_bytes_ + 15) / 16 * 16;
 
     std::ostringstream pstore;
+    auto emit_lw = [&](const char *rd, int off) {
+      if (off >= -2048 && off <= 2047) {
+        pstore << "  lw " << rd << ", " << off << "(s0)\n";
+      } else {
+        pstore << "  li t2, " << off << "\n";
+        pstore << "  add t2, s0, t2\n";
+        pstore << "  lw " << rd << ", 0(t2)\n";
+      }
+    };
+    auto emit_sw = [&](const char *rs, int off) {
+      if (off >= -2048 && off <= 2047) {
+        pstore << "  sw " << rs << ", " << off << "(s0)\n";
+      } else {
+        pstore << "  li t2, " << off << "\n";
+        pstore << "  add t2, s0, t2\n";
+        pstore << "  sw " << rs << ", 0(t2)\n";
+      }
+    };
     for (std::size_t i = 0; i < param_offsets.size(); ++i) {
       if (i < 8) {
-        pstore << "  sw a" << i << ", " << param_offsets[i] << "(s0)\n";
+        const std::string reg = "a" + std::to_string(i);
+        emit_sw(reg.c_str(), param_offsets[i]);
       } else {
-        pstore << "  lw t0, " << (32 + frame + 4 * static_cast<int>(i - 8))
-               << "(s0)\n";
-        pstore << "  sw t0, " << param_offsets[i] << "(s0)\n";
+        emit_lw("t0", 32 + frame + 4 * static_cast<int>(i - 8));
+        emit_sw("t0", param_offsets[i]);
       }
     }
 
