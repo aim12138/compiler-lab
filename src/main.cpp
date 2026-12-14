@@ -1996,7 +1996,7 @@ class RiscvGen {
       scopes_.back()[st.name] = sym;
       if (st.init) {
         GenExpr(*st.init->expr);
-        os_buf_ << "  sw a0, " << sym.offset << "(s0)\n";
+        EmitSw("a0", sym.offset, "s0");
       }
       return;
     }
