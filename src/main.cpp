@@ -374,14 +374,13 @@ struct Program {
   std::vector<FuncDef> funcs;
 };
 
-// Walks an initialiser and calls emit(flat_index, expr) for every scalar that
-// is explicitly initialised.  Handles nesting, flat lists, scalar braces and
-// partial initialisers (missing elements keep their zero default), following
-// the C rules closely enough for SysY test programmes.
-template <typename F>
-void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
-              std::size_t &pos, std::size_t total, F emit);
-
+// C initialiser semantics matching clang/gcc: unbraced scalars fill the array
+// flat in row-major order (brace elision).  A braced list initialises the
+// largest sub-aggregate that starts at the current position and is no bigger
+// than one member of the current level; if the position is not on any
+// sub-aggregate boundary, the braces wrap a single scalar.  A braced
+// sub-aggregate always occupies its full extent (even "{}"); excess
+// initialisers inside it are dropped.
 template <typename F>
 const Expr *FirstScalarOf(const InitVal &iv) {
   const InitVal *cur = &iv;
@@ -393,9 +392,47 @@ const Expr *FirstScalarOf(const InitVal &iv) {
 }
 
 template <typename F>
+void FillRange(const std::vector<std::unique_ptr<InitVal>> &items,
+               const std::vector<std::size_t> &strides, std::size_t &pos,
+               std::size_t end, std::size_t member_stride, F emit) {
+  // strides is descending: member size at each level, ending with 1.
+  std::size_t mi = 0;
+  while (mi < strides.size() && strides[mi] != member_stride) ++mi;
+  for (const auto &ip : items) {
+    if (pos >= end) break;
+    const InitVal &item = *ip;
+    if (!item.is_list) {
+      emit(pos, *item.expr);
+      ++pos;
+      continue;
+    }
+    // largest sub-aggregate stride <= member_stride that aligns with pos
+    std::size_t t = 1;
+    std::size_t ti = strides.size() - 1;
+    for (std::size_t k = mi; k < strides.size(); ++k) {
+      if (pos % strides[k] == 0) {
+        t = strides[k];
+        ti = k;
+        break;
+      }
+    }
+    if (t == 1) {
+      const Expr *e = FirstScalarOf<F>(item);
+      if (e) emit(pos, *e);
+      ++pos;
+    } else {
+      const std::size_t sub_end = pos + t;
+      const std::size_t sub_member = strides[ti + 1];
+      FillRange(item.items, strides, pos, sub_end, sub_member, emit);
+      pos = sub_end;
+    }
+  }
+}
+
+template <typename F>
 void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
               std::size_t &pos, std::size_t total, F emit) {
-  if (level == static_cast<int>(dims.size())) {
+  if (dims.empty()) {
     const Expr *e = FirstScalarOf<F>(iv);
     if (e && pos < total) emit(pos, *e);
     ++pos;
@@ -406,27 +443,17 @@ void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
     ++pos;
     return;
   }
-  std::size_t stride = 1;
-  for (int k = level + 1; k < static_cast<int>(dims.size()); ++k) {
-    stride *= static_cast<std::size_t>(dims[k]);
+  // member size at each level (descending), ending with the scalar stride 1
+  std::vector<std::size_t> strides;
+  std::size_t s = 1;
+  for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+    s *= static_cast<std::size_t>(*it);
+    strides.push_back(s);
   }
-  const std::size_t start = pos;
-  const std::size_t level_end =
-      start + static_cast<std::size_t>(dims[level]) * stride;
-  for (const auto &item : iv.items) {
-    if (pos >= level_end) break;  // excess initialisers are ignored
-    if (item->is_list) {
-      // a braced list always starts a new sub-aggregate
-      const std::size_t sub_start =
-          start + ((pos - start + stride - 1) / stride) * stride;
-      pos = sub_start;
-      WalkInit(*item, dims, level + 1, pos, total, emit);
-      pos = sub_start + stride;
-    } else {
-      if (pos < total) emit(pos, *item->expr);
-      ++pos;
-    }
-  }
+  std::reverse(strides.begin(), strides.end());  // [total, ..., dims.back(), 1]
+  strides.push_back(1);
+  const std::size_t member_stride = strides.size() > 1 ? strides[1] : 1;
+  FillRange(iv.items, strides, pos, total, member_stride, emit);
 }
 
 // ------------------------------------------------------------------ parser --
@@ -500,13 +527,6 @@ class Parser {
   }
 
   // Infers the dimensions of an unsized array from its initialiser.
-  int CountScalars(const InitVal &iv) {
-    if (!iv.is_list) return 1;
-    int n = 0;
-    for (const auto &item : iv.items) n += CountScalars(*item);
-    return n;
-  }
-
   void ApplyInferredDims(std::vector<std::unique_ptr<Expr>> &dims,
                          const InitVal &iv) {
     std::size_t first_unsized = dims.size();
@@ -517,13 +537,24 @@ class Parser {
       }
     }
     if (first_unsized == dims.size()) return;
+    std::vector<int> probe;
     int known = 1;
-    for (std::size_t i = first_unsized + 1; i < dims.size(); ++i) {
-      if (!dims[i]) throw CompileError("cannot infer array size from initialiser");
-      known *= EvalGlobalConst(*dims[i]);
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+      if (i == first_unsized) {
+        probe.push_back(1 << 20);  // placeholder; only inner strides matter
+      } else {
+        if (!dims[i]) throw CompileError("cannot infer array size from initialiser");
+        const int d = EvalGlobalConst(*dims[i]);
+        probe.push_back(d);
+        if (i > first_unsized) known *= d;
+      }
     }
-    const int total = CountScalars(iv);
-    const int inferred = known > 0 ? (total + known - 1) / known : total;
+    std::size_t pos = 0;
+    WalkInit(iv, probe, 0, pos, static_cast<std::size_t>(1) << 30,
+             [](std::size_t, const Expr &) {});
+    const int inferred =
+        known > 0 ? static_cast<int>((pos + known - 1) / known)
+                  : static_cast<int>(pos);
     dims[first_unsized] = Expr::Num(inferred);
   }
 
