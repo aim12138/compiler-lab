@@ -1843,13 +1843,27 @@ class RiscvGen {
     out << "  sw ra, 28(sp)\n";
     out << "  sw s0, 24(sp)\n";
     out << "  sw s1, 20(sp)\n";
-    if (frame > 0) out << "  addi sp, sp, -" << frame << "\n";
+    if (frame > 0) {
+      if (frame <= 2047) {
+        out << "  addi sp, sp, -" << frame << "\n";
+      } else {
+        out << "  li t2, " << frame << "\n";
+        out << "  sub sp, sp, t2\n";
+      }
+    }
     out << "  mv s0, sp\n";
     out << pstore.str();
     out << os_buf_.str();
     out << ".Lret_" << f.name << ":\n";
     out << "  mv sp, s0\n";
-    if (frame > 0) out << "  addi sp, sp, " << frame << "\n";
+    if (frame > 0) {
+      if (frame <= 2047) {
+        out << "  addi sp, sp, " << frame << "\n";
+      } else {
+        out << "  li t2, " << frame << "\n";
+        out << "  add sp, sp, t2\n";
+      }
+    }
     out << "  lw s1, 20(sp)\n";
     out << "  lw s0, 24(sp)\n";
     out << "  lw ra, 28(sp)\n";
@@ -1881,7 +1895,7 @@ class RiscvGen {
             os_buf_ << "  la t1, " << st.target->name << "\n";
             os_buf_ << "  sw a0, 0(t1)\n";
           } else {
-            os_buf_ << "  sw a0, " << sym.offset << "(s0)\n";
+            EmitSw("a0", sym.offset, "s0");
           }
           return;
         }
@@ -1989,7 +2003,7 @@ class RiscvGen {
       GenLocalInit(*st.init, dims, 0, pos, sym.offset, total, written);
       for (int i = 0; i < total; ++i) {
         if (written[static_cast<std::size_t>(i)]) continue;
-        os_buf_ << "  sw zero, " << (sym.offset + i * 4) << "(s0)\n";
+        EmitSw("zero", sym.offset + i * 4, "s0");
       }
     }
   }
@@ -2006,8 +2020,7 @@ class RiscvGen {
     WalkInit(iv, dims, level, pos, static_cast<std::size_t>(total),
              [&](std::size_t i, const Expr &e) {
                GenExpr(e);
-               os_buf_ << "  sw a0, " << (base_offset + static_cast<int>(i) * 4)
-                       << "(s0)\n";
+               EmitSw("a0", base_offset + static_cast<int>(i) * 4, "s0");
                written[i] = true;
              });
   }
@@ -2039,11 +2052,11 @@ class RiscvGen {
       RiscvSym sym = Lookup(e.name);
       if (!sym.is_array) throw CompileError("'" + e.name + "' is not an array");
       if (sym.is_ptr) {
-        os_buf_ << "  lw a0, " << sym.offset << "(s0)\n";
+        EmitLw("a0", sym.offset, "s0");
       } else if (sym.is_global) {
         os_buf_ << "  la a0, " << e.name << "\n";
       } else {
-        os_buf_ << "  addi a0, s0, " << sym.offset << "\n";
+        EmitAddImm("a0", "s0", sym.offset);
       }
       return;
     }
@@ -2179,6 +2192,37 @@ class RiscvGen {
     os_buf_ << lend << ":\n";
   }
 
+  static bool FitsImm(int v) { return v >= -2048 && v <= 2047; }
+
+  void EmitAddImm(const char *rd, const char *rs, int imm) {
+    if (FitsImm(imm)) {
+      os_buf_ << "  addi " << rd << ", " << rs << ", " << imm << "\n";
+    } else {
+      os_buf_ << "  li t2, " << imm << "\n";
+      os_buf_ << "  add " << rd << ", " << rs << ", t2\n";
+    }
+  }
+
+  void EmitLw(const char *rd, int off, const char *base) {
+    if (FitsImm(off)) {
+      os_buf_ << "  lw " << rd << ", " << off << "(" << base << ")\n";
+    } else {
+      os_buf_ << "  li t2, " << off << "\n";
+      os_buf_ << "  add t2, " << base << ", t2\n";
+      os_buf_ << "  lw " << rd << ", 0(t2)\n";
+    }
+  }
+
+  void EmitSw(const char *rs, int off, const char *base) {
+    if (FitsImm(off)) {
+      os_buf_ << "  sw " << rs << ", " << off << "(" << base << ")\n";
+    } else {
+      os_buf_ << "  li t2, " << off << "\n";
+      os_buf_ << "  add t2, " << base << ", t2\n";
+      os_buf_ << "  sw " << rs << ", 0(t2)\n";
+    }
+  }
+
   void Push() {
     os_buf_ << "  addi sp, sp, -4\n";
     os_buf_ << "  sw a0, 0(sp)\n";
@@ -2205,7 +2249,7 @@ class RiscvGen {
           os_buf_ << "  la t1, " << e.name << "\n";
           os_buf_ << "  lw a0, 0(t1)\n";
         } else {
-          os_buf_ << "  lw a0, " << sym.offset << "(s0)\n";
+          EmitLw("a0", sym.offset, "s0");
         }
         return;
       }
