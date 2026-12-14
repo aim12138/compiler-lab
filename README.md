@@ -97,8 +97,8 @@ main:
 
 ## 评测结果
 
-Lv1–Lv9 在课程评测机（course.educg.net）上均为 **100.00 / 35/35 AC**（Koopa IR 与
-RISC-V 两个题目各 35 个测试点全部通过）。
+Lv1–Lv9 与 Final 在课程评测机（course.educg.net）上均为 **100.00**：Lv1–Lv9 各 35/35 AC，
+Final 各 24/24 AC（Koopa IR 与 RISC-V 两个题目全部通过）。
 
 ## 目录结构
 
