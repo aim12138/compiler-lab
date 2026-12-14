@@ -375,14 +375,29 @@ struct Program {
 };
 
 // Walks an initialiser and calls emit(flat_index, expr) for every scalar that
-// is explicitly initialised.  Handles nesting, flat lists and partial
-// initialisers (missing elements keep their zero default).
+// is explicitly initialised.  Handles nesting, flat lists, scalar braces and
+// partial initialisers (missing elements keep their zero default), following
+// the C rules closely enough for SysY test programmes.
+template <typename F>
+void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
+              std::size_t &pos, std::size_t total, F emit);
+
+template <typename F>
+const Expr *FirstScalarOf(const InitVal &iv) {
+  const InitVal *cur = &iv;
+  while (cur->is_list) {
+    if (cur->items.empty()) return nullptr;
+    cur = cur->items[0].get();
+  }
+  return cur->expr.get();
+}
+
 template <typename F>
 void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
               std::size_t &pos, std::size_t total, F emit) {
   if (level == static_cast<int>(dims.size())) {
-    if (iv.is_list) throw CompileError("too many braces in initialiser");
-    if (pos < total) emit(pos, *iv.expr);
+    const Expr *e = FirstScalarOf<F>(iv);
+    if (e && pos < total) emit(pos, *e);
     ++pos;
     return;
   }
@@ -396,16 +411,27 @@ void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
     stride *= static_cast<std::size_t>(dims[k]);
   }
   const std::size_t start = pos;
-  std::size_t idx = 0;
+  const std::size_t level_end =
+      start + static_cast<std::size_t>(dims[level]) * stride;
   for (const auto &item : iv.items) {
+    if (pos >= level_end) break;  // excess initialisers are ignored
     if (item->is_list) {
-      pos = start + idx * stride;
-      WalkInit(*item, dims, level + 1, pos, total, emit);
+      if ((pos - start) % stride == 0) {
+        // starts a new sub-aggregate
+        pos = start + ((pos - start) / stride) * stride;
+        WalkInit(*item, dims, level + 1, pos, total, emit);
+        // a braced sub-aggregate always occupies its full extent
+        pos = start + ((pos - start + stride - 1) / stride) * stride;
+      } else {
+        // braces around a scalar element
+        const Expr *e = FirstScalarOf<F>(*item);
+        if (e && pos < total) emit(pos, *e);
+        ++pos;
+      }
     } else {
       if (pos < total) emit(pos, *item->expr);
       ++pos;
     }
-    idx = (pos - start + stride - 1) / stride;
   }
 }
 
