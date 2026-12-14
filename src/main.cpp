@@ -1967,14 +1967,14 @@ class RiscvGen {
         const std::string lend = ".Lend" + std::to_string(id);
         GenExpr(*st.expr);
         if (st.else_stmt) {
-          os_buf_ << "  beqz a0, " << lelse << "\n";
+          BranchZero(lelse);
           GenStmt(*st.then_stmt);
           os_buf_ << "  j " << lend << "\n";
           os_buf_ << lelse << ":\n";
           GenStmt(*st.else_stmt);
           os_buf_ << lend << ":\n";
         } else {
-          os_buf_ << "  beqz a0, " << lend << "\n";
+          BranchZero(lend);
           GenStmt(*st.then_stmt);
           os_buf_ << lend << ":\n";
         }
@@ -1986,7 +1986,7 @@ class RiscvGen {
         const std::string lend = ".Lend" + std::to_string(id);
         os_buf_ << lcond << ":\n";
         GenExpr(*st.expr);
-        os_buf_ << "  beqz a0, " << lend << "\n";
+        BranchZero(lend);
         loops_.push_back({lcond, lend});
         GenStmt(*st.body_stmt);
         loops_.pop_back();
@@ -2220,7 +2220,7 @@ class RiscvGen {
     const std::string lend = ".Lscend" + std::to_string(id);
     const bool is_and = (e.op == BinOp::LAnd);
     GenExpr(*e.lhs);
-    os_buf_ << (is_and ? "  beqz a0, " : "  bnez a0, ") << lshort << "\n";
+    if (is_and) BranchZero(lshort); else BranchNonZero(lshort);
     GenExpr(*e.rhs);
     os_buf_ << "  snez a0, a0\n";
     os_buf_ << "  j " << lend << "\n";
@@ -2230,6 +2230,22 @@ class RiscvGen {
   }
 
   static bool FitsImm(int v) { return v >= -2048 && v <= 2047; }
+
+  // Conditional branches (beqz/bnez) only reach +/-4KB.  Invert the condition
+  // to a nearby label and use an unconditional j ( +/-1MB) for the long hop so
+  // large functions assemble correctly.
+  void BranchZero(const std::string &target) {
+    const std::string inv = ".Linv" + std::to_string(label_++);
+    os_buf_ << "  bnez a0, " << inv << "\n";
+    os_buf_ << "  j " << target << "\n";
+    os_buf_ << inv << ":\n";
+  }
+  void BranchNonZero(const std::string &target) {
+    const std::string inv = ".Linv" + std::to_string(label_++);
+    os_buf_ << "  beqz a0, " << inv << "\n";
+    os_buf_ << "  j " << target << "\n";
+    os_buf_ << inv << ":\n";
+  }
 
   void EmitAddImm(const char *rd, const char *rs, int imm) {
     if (FitsImm(imm)) {
@@ -2305,8 +2321,13 @@ class RiscvGen {
         const int nreg = n < 8 ? n : 8;
         const int nstack = n - nreg;
 
-        os_buf_ << "  andi s1, sp, 15\n";
-        os_buf_ << "  sub sp, sp, s1\n";
+        // Align sp to 16 and stash the adjustment in a reserved 16-byte block.
+        // It must survive nested calls inside the arguments, so it cannot live
+        // in a register (s1 would be clobbered by an inner call).
+        os_buf_ << "  andi t0, sp, 15\n";
+        os_buf_ << "  sub sp, sp, t0\n";
+        os_buf_ << "  addi sp, sp, -16\n";
+        os_buf_ << "  sw t0, 12(sp)\n";
 
         for (int i = 0; i < nreg; ++i) {
           GenExpr(*e.args[i]);
@@ -2322,7 +2343,9 @@ class RiscvGen {
         }
         os_buf_ << "  call " << e.name << "\n";
         if (n > 0) os_buf_ << "  addi sp, sp, " << n * 4 << "\n";
-        os_buf_ << "  add sp, sp, s1\n";
+        os_buf_ << "  lw t0, 12(sp)\n";
+        os_buf_ << "  addi sp, sp, 16\n";
+        os_buf_ << "  add sp, sp, t0\n";
         return;
       }
       case Expr::Kind::Unary:
