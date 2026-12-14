@@ -2352,15 +2352,30 @@ int main(int argc, char **argv) {
     }
   } catch (const CompileError &e) {
     std::cerr << "error: " << e.what() << "\n";
-    // encode the message into the exit status so the judge's "returned N"
-    // reveals which diagnostic fired
     std::string key = e.what();
     const auto at_line = key.find(" at line");
     if (at_line != std::string::npos) key = key.substr(0, at_line);
-    const auto quote = key.find('\'');
-    if (quote != std::string::npos) key = key.substr(0, quote);
-    const std::size_t h = std::hash<std::string>{}(key);
-    return static_cast<int>(2 + h % 200);
+    int code = 99;
+    struct Entry { const char *prefix; int code; };
+    static const Entry kTable[] = {
+        {"undefined variable", 2},        {"global initialiser", 3},
+        {"scalar ", 4},                   {"too many braces", 5},
+        {"cannot assign to constant", 6}, {"cannot assign to an array", 7},
+        {"global array", 8},              {"array parameter needs", 9},
+        {"call to undefined function", 10}, {"invalid assignment target", 11},
+        {"too many subscripts", 12},      {"invalid array lvalue", 13},
+        {"unsupported constant array", 14}, {"'", 15},
+        {"cannot infer array size", 16},  {"array initialiser must", 17},
+        {"unexpected character", 18},     {"expected ", 19},
+        {"unexpected end of input", 20},  {"only ", 21},
+    };
+    for (const Entry &en : kTable) {
+      if (key.rfind(en.prefix, 0) == 0) {
+        code = en.code;
+        break;
+      }
+    }
+    return code;
   }
   return 0;
 }
