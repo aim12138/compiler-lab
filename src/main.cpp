@@ -394,10 +394,10 @@ const Expr *FirstScalarOf(const InitVal &iv) {
 template <typename F>
 void FillRange(const std::vector<std::unique_ptr<InitVal>> &items,
                const std::vector<std::size_t> &strides, std::size_t &pos,
-               std::size_t end, std::size_t member_stride, F emit) {
-  // strides is descending: member size at each level, ending with 1.
-  std::size_t mi = 0;
-  while (mi < strides.size() && strides[mi] != member_stride) ++mi;
+               std::size_t end, std::size_t mi, F emit) {
+  // strides is descending: member size at each level, ending with 1.  mi is
+  // the index of the current level's member size (passed by index, not value,
+  // because a dimension of 1 makes consecutive strides equal).
   for (const auto &ip : items) {
     if (pos >= end) break;
     const InitVal &item = *ip;
@@ -422,8 +422,7 @@ void FillRange(const std::vector<std::unique_ptr<InitVal>> &items,
       ++pos;
     } else {
       const std::size_t sub_end = pos + t;
-      const std::size_t sub_member = strides[ti + 1];
-      FillRange(item.items, strides, pos, sub_end, sub_member, emit);
+      FillRange(item.items, strides, pos, sub_end, ti + 1, emit);
       pos = sub_end;
     }
   }
@@ -452,8 +451,7 @@ void WalkInit(const InitVal &iv, const std::vector<int> &dims, int level,
   }
   std::reverse(strides.begin(), strides.end());  // [total, ..., dims.back(), 1]
   strides.push_back(1);
-  const std::size_t member_stride = strides.size() > 1 ? strides[1] : 1;
-  FillRange(iv.items, strides, pos, total, member_stride, emit);
+  FillRange(iv.items, strides, pos, total, 1, emit);
 }
 
 // ------------------------------------------------------------------ parser --
